@@ -1740,7 +1740,11 @@ export async function removeRosterMember(
         ),
       );
       for (const snap of contactSnaps) {
-        if (snap.exists() && snap.data().uid === linked.uid) {
+        if (
+          snap.exists() &&
+          snap.data().uid === linked.uid &&
+          snap.data().activeMessId === params.messId
+        ) {
           existingContactRefs.push(snap.ref);
         }
       }
@@ -1911,10 +1915,14 @@ export async function leaveCurrentMess(
       ),
     ),
     resolvedEmail
-      ? getDoc(doc(db, "messes", params.messId, "emailInvites", resolvedEmail))
+      ? getDoc(
+          doc(db, "messes", params.messId, "emailInvites", resolvedEmail),
+        ).catch(() => null)
       : Promise.resolve(null),
     resolvedPhone
-      ? getDoc(doc(db, "messes", params.messId, "phoneInvites", resolvedPhone))
+      ? getDoc(
+          doc(db, "messes", params.messId, "phoneInvites", resolvedPhone),
+        ).catch(() => null)
       : Promise.resolve(null),
   ]);
 

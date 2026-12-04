@@ -9,6 +9,8 @@ import {
   canLeaveMess,
   canRemoveMessMember,
 } from "@/lib/mess-lock";
+import { contactInputSchema } from "@/lib/schemas";
+import { createInitialDemoState } from "@/lib/demo-seed";
 import type {
   ContactDirectoryEntry,
   MessMembership,
@@ -162,5 +164,24 @@ describe("Strict One-Mess-Per-User lock & member removal guards", () => {
     expect(canLeaveMess({ mess: activeMess, actorUid: "uid-member" }).ok).toBe(
       true,
     );
+  });
+
+  it("validates contactInputSchema and seeds Demo directory availability states", () => {
+    expect(contactInputSchema.safeParse({ contact: "ab" }).success).toBe(false);
+    expect(
+      contactInputSchema.safeParse({ contact: "tariq@messledger.demo" }).success,
+    ).toBe(true);
+
+    const demo = createInitialDemoState();
+    const tariq = demo.demoContacts.find(
+      (c) => c.contactKey === "email:tariq@messledger.demo",
+    );
+    const hasan = demo.demoContacts.find(
+      (c) => c.contactKey === "email:hasan@messledger.demo",
+    );
+    expect(tariq?.activeMessId).toBeNull();
+    expect(canAddRegisteredUserToMess(tariq!, demo.mess.id).ok).toBe(true);
+    expect(hasan?.activeMessId).toBe("demo-other-mess-99");
+    expect(canAddRegisteredUserToMess(hasan!, demo.mess.id).ok).toBe(false);
   });
 });

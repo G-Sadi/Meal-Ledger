@@ -14,9 +14,10 @@ It replaces manual monthly mess spreadsheets (`Person / L / D / 1..31 / Total Da
 - **Daily Bazar, Multi-Installment Deposits & Utility Splits:** Log itemized bazar trips (`"biriyani, dim"`), track unlimited installment deposits (`1st`, `2nd`, `3rd`...), and split Gas / Khala / Other bills equally across active members or via custom per-member overrides.
 - **Smart CSV Spreadsheet Importer & Exporter:** Import existing paired `L`/`D` mess spreadsheets with validation warnings, or export full CSV & printable PDF monthly statements.
 - **Interactive Analytics & Immutable Audit Log:** Recharts trajectory charts (Daily Bazar vs. Live Meal Rate, Member Deposits vs. Total Cost, Lunch vs. Dinner volume) plus an append-only audit trail (`logs` subcollection where `update` and `delete` are denied in `firestore.rules`).
-- **Dual-Portal Authentication (Phone OTP + Email/Google):** Dedicated **Manager Login** and **Member Login** portals, supporting both Sign In and Create Account via **Phone Number (Firebase SMS OTP)** or **Email/Password & Google**, with strict zero-client-escalation role verification against Cloud Firestore.
+- **Dual-Portal Authentication (Phone OTP + Email/Google) & Registration-First UX:** Dedicated **Manager Login** and **Member Login** portals, supporting both Create Account (Sign Up) and Sign In via **Phone Number (Firebase SMS OTP)** or **Email/Password & Google**, with privacy-safe `contactDirectory` exact-match lookup and zero-client-escalation role verification against Cloud Firestore.
+- **Strict One-Mess-Per-User Lock & Dual Roommate Onboarding:** Each account can actively belong to **only one Mess at a time** (enforced in UI, service layer, and `firestore.rules`). New Managers can look up registered users by email/phone when creating a Mess (Flow A) or in **Members & Settings** (Flow B), remove non-manager members with automatic account release, or allow members to self-leave so they are free to create or join another group.
 - **Monthly Manager Rotation & Permission-Based Handover:** Track `Managed by: [Name]` per month (`MonthDocument`), nominate an incoming Manager by joined account, Email, or Phone (`HM-XXXXXX` one-time handover code), and execute an **atomic Firestore transaction** that promotes the new Manager and immediately demotes the previous Manager to Read-Only Member.
-- **Interactive Demo Sandbox Mode:** Instant in-browser evaluation with live **Sadi / Rafiq** persona switching so you can test the 31-day matrix AND the Monthly Manager Handover / demotion flow before connecting Firebase.
+- **Interactive Demo Sandbox Mode:** Instant in-browser evaluation with live **Sadi / Rafiq** persona switching so you can test the 31-day matrix, Registered Contact Lookup (`tariq@messledger.demo`, `hasan@messledger.demo`), Member Removal / Self-Leave, and Monthly Manager Handover before connecting Firebase.
 
 ---
 
@@ -46,15 +47,17 @@ src/
     use-mess-workspace.tsx # Real-time Firestore onSnapshot workspace, self-sync & handover actions
   lib/
     meal-math.ts         # Decimal-safe financial engine
+    contact-directory.ts # Email/phone exact-match lookup key normalizers
+    mess-lock.ts         # Strict One-Mess-Per-User, removal & self-leave domain guards
     phone.ts             # E.164 phone normalization (auto +880 for BD local numbers)
     handover-logic.ts    # Pure single-manager rotation state transition & validation logic
     csv-parser.ts        # Mess spreadsheet CSV parser & template generator
     csv-exporter.ts      # Monthly CSV exporter (includes month Manager attribution)
-    schemas.ts           # Zod validation schemas (meals, bazar, phones, OTP, handover)
+    schemas.ts           # Zod validation schemas (meals, bazar, phones, OTP, handover, contacts)
     firebase.ts          # Safe Firebase Web SDK initialization
-    firestore-service.ts # Atomic batched writes, runTransaction Manager handover & audit logs
-    demo-seed.ts         # Realistic 31-day Demo Sandbox data
-    __tests__/           # Vitest unit tests (meal-math, csv-parser, phone & handover governance)
+    firestore-service.ts # Atomic batched writes, contactDirectory sync, remove/leave & handover
+    demo-seed.ts         # Realistic 31-day Demo Sandbox data & demo contact directory
+    __tests__/           # Vitest unit tests (meal-math, csv-parser, phone/handover, mess-lock)
   types/
     mess.ts              # Strict TypeScript domain models
 firestore.rules          # Production-grade Cloud Firestore Security Rules
