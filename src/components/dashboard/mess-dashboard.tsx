@@ -12,6 +12,7 @@ import {
   FileSpreadsheet,
   History,
   LayoutGrid,
+  Lock,
   LogOut,
   Plus,
   Printer,
@@ -50,6 +51,7 @@ import {
 import { useAuth } from "@/hooks/use-auth";
 import { useMessWorkspace } from "@/hooks/use-mess-workspace";
 import { exportMonthToCsv } from "@/lib/csv-exporter";
+import { assertUserNotInMess } from "@/lib/mess-lock";
 import { CURRENCY_OPTIONS, createMessSchema, joinInviteSchema } from "@/lib/schemas";
 import { cn } from "@/lib/utils";
 import type {
@@ -72,7 +74,7 @@ export function MessDashboard() {
   const {
     firebaseConfigured,
     user,
-    messRefs,
+    activeMessId,
     demoActorRole,
     setDemoActorRole,
     exitDemoMode,
@@ -83,6 +85,7 @@ export function MessDashboard() {
     loading,
     isDemoMode,
     mess,
+    myMembership,
     memberships,
     members,
     emailInvites,
@@ -102,7 +105,7 @@ export function MessDashboard() {
     isManagerEffective,
     previewAsMember,
     setPreviewAsMember,
-    switchActiveMess,
+    lookupContact,
     createMess,
     joinByInviteCode,
     linkSelfMember,
@@ -116,6 +119,8 @@ export function MessDashboard() {
     removeDeposit,
     saveUtilityConfig,
     addMember,
+    removeMember,
+    leaveMess,
     toggleMemberStatus,
     sendMemberEmailInvite,
     sendMemberPhoneInvite,
@@ -208,6 +213,12 @@ export function MessDashboard() {
     setDepositDefaultKind(entry.kind ?? "deposit");
     setDepositDialogOpen(true);
   };
+
+  const messModalLockCheck = assertUserNotInMess({
+    activeMessId: isDemoMode ? mess.id : activeMessId ?? mess.id,
+    activeMessName: mess.name,
+    actionLabel: "create or join another Mess",
+  });
 
   const sadiDemoRole =
     memberships.find((m) => m.uid === "demo-manager-uid")?.role ?? "manager";
@@ -404,33 +415,21 @@ export function MessDashboard() {
                   </Badge>
                 </div>
 
-                {!isDemoMode && messRefs.length > 0 ? (
-                  <div className="mt-0.5 flex items-center gap-1.5">
-                    <select
-                      aria-label="Switch active mess"
-                      value={mess.id}
-                      onChange={(e) => void switchActiveMess(e.target.value)}
-                      className="bg-transparent text-xs font-medium text-slate-600 focus:outline-none dark:text-slate-300"
-                    >
-                      {messRefs.map((ref) => (
-                        <option key={ref.messId} value={ref.messId}>
-                          {ref.messName} ({ref.role})
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => setMessModalOpen(true)}
-                      className="text-[11px] font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
-                    >
-                      + Mess
-                    </button>
-                  </div>
-                ) : (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                <div className="mt-0.5 flex items-center gap-1.5">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
                     {mess.name}
-                  </p>
-                )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMessModalError(null);
+                      setMessModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                  >
+                    + Mess
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -532,6 +531,28 @@ export function MessDashboard() {
 
       {/* Main Content Workspace */}
       <main className="mx-auto max-w-[1600px] space-y-5 px-4 py-5 sm:px-6">
+        {isDemoMode && !myMembership ? (
+          <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+            <span>
+              <strong>Demo Account Left Mess:</strong> This Demo account left{" "}
+              <strong>{mess.name}</strong>. Switch back to Manager (Sadi) or
+              reset the Demo Sandbox to restore membership.
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setDemoActorRole("manager")}
+              >
+                Switch to Sadi
+              </Button>
+              <Button variant="primary" size="sm" onClick={resetDemoData}>
+                Reset Demo Sandbox
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {/* Pending Incoming Manager Promotion Banner */}
         {pendingTransfersForMe.length > 0 ? (
           <div className="no-print space-y-2">
@@ -727,6 +748,7 @@ export function MessDashboard() {
               mess={mess}
               members={members}
               memberships={memberships}
+              ledger={ledger}
               emailInvites={emailInvites}
               phoneInvites={phoneInvites}
               managerTransfers={managerTransfers}
@@ -734,9 +756,13 @@ export function MessDashboard() {
               months={months}
               activeMonthKey={activeMonthKey}
               canEdit={isManagerEffective}
+              isRealManager={realRole === "manager"}
               isDemoMode={isDemoMode}
               linkedMemberId={linkedMember?.id ?? null}
+              onLookupContact={lookupContact}
               onAddMember={addMember}
+              onRemoveMember={removeMember}
+              onLeaveMess={leaveMess}
               onToggleMemberStatus={toggleMemberStatus}
               onSendEmailInvite={sendMemberEmailInvite}
               onSendPhoneInvite={sendMemberPhoneInvite}
@@ -926,109 +952,143 @@ export function MessDashboard() {
         title="Add or Join Mess Workspace"
         maxWidth="max-w-md"
       >
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-950">
-            <button
-              type="button"
-              onClick={() => {
-                setMessModalError(null);
-                setMessModalTab("create");
-              }}
-              className={cn(
-                "rounded-lg py-1.5 text-xs font-semibold",
-                messModalTab === "create"
-                  ? "bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100"
-                  : "text-slate-500",
-              )}
-            >
-              Create New Mess
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMessModalError(null);
-                setMessModalTab("join");
-              }}
-              className={cn(
-                "rounded-lg py-1.5 text-xs font-semibold",
-                messModalTab === "join"
-                  ? "bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100"
-                  : "text-slate-500",
-              )}
-            >
-              Join via Invite Code
-            </button>
-          </div>
-
-          <form
-            onSubmit={(e) => void handleCreateOrJoinMess(e)}
-            className="space-y-3"
-          >
-            {messModalTab === "create" ? (
-              <>
-                <div>
-                  <Label htmlFor="modal-mess-name">Mess Name</Label>
-                  <Input
-                    id="modal-mess-name"
-                    value={newMessName}
-                    onChange={(e) => setNewMessName(e.target.value)}
-                    placeholder="e.g. Banani Mess"
-                    className="mt-1"
-                    required
-                  />
+        {!messModalLockCheck.ok ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+              <div className="flex items-start gap-2.5">
+                <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="space-y-1">
+                  <p className="font-bold">Strict One-Mess-Per-User Limit</p>
+                  <p>{messModalLockCheck.reason}</p>
                 </div>
-                <div>
-                  <Label htmlFor="modal-mess-currency">Currency</Label>
-                  <select
-                    id="modal-mess-currency"
-                    value={newMessCurrency}
-                    onChange={(e) =>
-                      setNewMessCurrency(e.target.value as CurrencySymbol)
-                    }
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-800 dark:bg-slate-950"
-                  >
-                    {CURRENCY_OPTIONS.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </>
-            ) : (
-              <div>
-                <Label htmlFor="modal-join-code">Invite Code</Label>
-                <Input
-                  id="modal-join-code"
-                  value={joinCodeInput}
-                  onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
-                  placeholder="ML-XXXXXX"
-                  className="mt-1 font-mono uppercase"
-                  required
-                />
               </div>
-            )}
-
-            {messModalError ? (
-              <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-                {messModalError}
-              </p>
-            ) : null}
-
+            </div>
             <div className="flex justify-end gap-2">
               <Button
                 type="button"
                 variant="secondary"
                 onClick={() => setMessModalOpen(false)}
               >
-                Cancel
+                Close
               </Button>
-              <Button type="submit" variant="primary">
-                {messModalTab === "create" ? "Create Mess" : "Join Mess"}
+              <Button
+                type="button"
+                variant="primary"
+                onClick={() => {
+                  setMessModalOpen(false);
+                  setActiveTab("settings");
+                }}
+              >
+                <Settings className="h-3.5 w-3.5" />
+                Go to Members &amp; Settings
               </Button>
             </div>
-          </form>
-        </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-950">
+              <button
+                type="button"
+                onClick={() => {
+                  setMessModalError(null);
+                  setMessModalTab("create");
+                }}
+                className={cn(
+                  "rounded-lg py-1.5 text-xs font-semibold",
+                  messModalTab === "create"
+                    ? "bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100"
+                    : "text-slate-500",
+                )}
+              >
+                Create New Mess
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMessModalError(null);
+                  setMessModalTab("join");
+                }}
+                className={cn(
+                  "rounded-lg py-1.5 text-xs font-semibold",
+                  messModalTab === "join"
+                    ? "bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100"
+                    : "text-slate-500",
+                )}
+              >
+                Join via Invite Code
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleCreateOrJoinMess(e)}
+              className="space-y-3"
+            >
+              {messModalTab === "create" ? (
+                <>
+                  <div>
+                    <Label htmlFor="modal-mess-name">Mess Name</Label>
+                    <Input
+                      id="modal-mess-name"
+                      value={newMessName}
+                      onChange={(e) => setNewMessName(e.target.value)}
+                      placeholder="e.g. Banani Mess"
+                      className="mt-1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="modal-mess-currency">Currency</Label>
+                    <select
+                      id="modal-mess-currency"
+                      value={newMessCurrency}
+                      onChange={(e) =>
+                        setNewMessCurrency(e.target.value as CurrencySymbol)
+                      }
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-800 dark:bg-slate-950"
+                    >
+                      {CURRENCY_OPTIONS.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <Label htmlFor="modal-join-code">Invite Code</Label>
+                  <Input
+                    id="modal-join-code"
+                    value={joinCodeInput}
+                    onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                    placeholder="ML-XXXXXX"
+                    className="mt-1 font-mono uppercase"
+                    required
+                  />
+                </div>
+              )}
+
+              {messModalError ? (
+                <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                  {messModalError}
+                </p>
+              ) : null}
+
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => setMessModalOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary">
+                  {messModalTab === "create" ? "Create Mess" : "Join Mess"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        )}
       </DialogModal>
     </div>
   );

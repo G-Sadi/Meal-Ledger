@@ -6,17 +6,23 @@ import {
   Archive,
   ArrowRightLeft,
   Check,
+  CheckCircle2,
   Copy,
   Crown,
+  Lock,
+  LogOut,
   Mail,
   Phone,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings2,
   Shield,
   ShieldCheck,
+  Trash2,
   UserCheck,
   UserPlus,
+  X,
   XCircle,
 } from "lucide-react";
 import { ThemeTriStateControl } from "@/components/theme/theme-control";
@@ -30,7 +36,9 @@ import {
   MemberAvatar,
   Switch,
 } from "@/components/ui/primitives";
+import type { ParsedContactLookup } from "@/lib/contact-directory";
 import { formatMonthKey, formatMonthLabel, parseMonthKey } from "@/lib/meal-math";
+import { canAddRegisteredUserToMess, canRemoveMessMember } from "@/lib/mess-lock";
 import { maskPhoneNumber, normalizePhoneNumber } from "@/lib/phone";
 import {
   CURRENCY_OPTIONS,
@@ -39,6 +47,8 @@ import {
   memberInputSchema,
 } from "@/lib/schemas";
 import type {
+  ComputedMonthLedger,
+  ContactDirectoryEntry,
   CurrencySymbol,
   EmailInvite,
   ManagerTransfer,
@@ -53,6 +63,7 @@ export function MessSettingsTab({
   mess,
   members,
   memberships,
+  ledger,
   emailInvites,
   phoneInvites,
   managerTransfers,
@@ -60,9 +71,13 @@ export function MessSettingsTab({
   months,
   activeMonthKey,
   canEdit,
+  isRealManager,
   isDemoMode,
   linkedMemberId,
+  onLookupContact,
   onAddMember,
+  onRemoveMember,
+  onLeaveMess,
   onToggleMemberStatus,
   onSendEmailInvite,
   onSendPhoneInvite,
@@ -77,6 +92,7 @@ export function MessSettingsTab({
   mess: MessWorkspace;
   members: RosterMember[];
   memberships: MessMembership[];
+  ledger: ComputedMonthLedger;
   emailInvites: EmailInvite[];
   phoneInvites: PhoneInvite[];
   managerTransfers: ManagerTransfer[];
@@ -84,13 +100,21 @@ export function MessSettingsTab({
   months: MonthDocument[];
   activeMonthKey: string;
   canEdit: boolean;
+  isRealManager: boolean;
   isDemoMode: boolean;
   linkedMemberId: string | null;
+  onLookupContact: (rawContact: string) => Promise<{
+    parsed: ParsedContactLookup;
+    entry: ContactDirectoryEntry | null;
+  }>;
   onAddMember: (params: {
     displayName: string;
     emailInvite?: string;
     phoneInvite?: string;
+    registeredUid?: string;
   }) => Promise<void>;
+  onRemoveMember: (member: RosterMember) => Promise<boolean>;
+  onLeaveMess: () => Promise<boolean>;
   onToggleMemberStatus: (member: RosterMember) => Promise<void>;
   onSendEmailInvite: (memberId: string, email: string) => Promise<void>;
   onSendPhoneInvite: (memberId: string, phoneNumber: string) => Promise<void>;
@@ -120,8 +144,23 @@ export function MessSettingsTab({
   const [newName, setNewName] = useState("");
   const [newEmail, setNewEmail] = useState("");
   const [newPhone, setNewPhone] = useState("");
+  const [lookupContactInput, setLookupContactInput] = useState("");
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [lookupStatus, setLookupStatus] = useState<{
+    kind: "available" | "unregistered";
+    text: string;
+  } | null>(null);
+  const [lookedUpUid, setLookedUpUid] = useState<string | null>(null);
   const [memberError, setMemberError] = useState<string | null>(null);
   const [addingMember, setAddingMember] = useState(false);
+
+  const [removingMember, setRemovingMember] = useState<RosterMember | null>(
+    null,
+  );
+  const [removingSubmitting, setRemovingSubmitting] = useState(false);
+  const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
+  const [leavingSubmitting, setLeavingSubmitting] = useState(false);
 
   const [messName, setMessName] = useState(mess.name);
   const [currency, setCurrency] = useState<CurrencySymbol>(mess.currency);
@@ -212,6 +251,67 @@ export function MessSettingsTab({
     (tr) => tr.status === "pending" && tr.messId === mess.id,
   );
 
+  const activityByMemberId = useMemo(() => {
+    const map = new Map<
+      string,
+      { mealCount: number; depositCount: number; totalDeposit: number }
+    >();
+    for (const row of ledger.memberRows) {
+      map.set(row.member.id, {
+        mealCount: row.mealCount,
+        depositCount: row.deposits.length,
+        totalDeposit: row.totalDeposit,
+      });
+    }
+    return map;
+  }, [ledger.memberRows]);
+
+  const handleLookupExistingUser = async () => {
+    setLookupError(null);
+    setLookupStatus(null);
+    setLookedUpUid(null);
+    setMemberError(null);
+    if (!lookupContactInput.trim()) return;
+    setLookupLoading(true);
+    try {
+      const { parsed, entry } = await onLookupContact(lookupContactInput);
+      if (entry) {
+        const availability = canAddRegisteredUserToMess(entry, mess.id);
+        if (!availability.ok) {
+          setLookupError(availability.reason);
+          return;
+        }
+        setLookedUpUid(entry.uid);
+        setNewName(entry.displayName);
+        if (parsed.contactType === "email") {
+          setNewEmail(parsed.normalizedValue);
+        } else {
+          setNewPhone(parsed.normalizedValue);
+        }
+        setLookupStatus({
+          kind: "available",
+          text: `Registered user found: ${entry.displayName} (Available to link immediately).`,
+        });
+      } else {
+        if (parsed.contactType === "email") {
+          setNewEmail(parsed.normalizedValue);
+        } else {
+          setNewPhone(parsed.normalizedValue);
+        }
+        setLookupStatus({
+          kind: "unregistered",
+          text: `No registered MessLedger account yet for ${parsed.normalizedValue}. Enter their Display Name below to save a pre-invite.`,
+        });
+      }
+    } catch (err) {
+      setLookupError(
+        err instanceof Error ? err.message : "Could not look up contact.",
+      );
+    } finally {
+      setLookupLoading(false);
+    }
+  };
+
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = memberInputSchema.safeParse({
@@ -230,10 +330,15 @@ export function MessSettingsTab({
         displayName: parsed.data.displayName,
         emailInvite: parsed.data.emailInvite || undefined,
         phoneInvite: parsed.data.phoneInvite || undefined,
+        registeredUid: lookedUpUid ?? undefined,
       });
       setNewName("");
       setNewEmail("");
       setNewPhone("");
+      setLookupContactInput("");
+      setLookedUpUid(null);
+      setLookupStatus(null);
+      setLookupError(null);
     } catch (err) {
       setMemberError(
         err instanceof Error ? err.message : "Failed to add member",
@@ -422,55 +527,135 @@ export function MessSettingsTab({
         ) : null}
 
         {canEdit ? (
-          <form
-            onSubmit={(e) => void handleAddMember(e)}
-            className="mt-4 grid grid-cols-1 gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 sm:grid-cols-12 dark:border-slate-800 dark:bg-slate-950/60"
-          >
-            <div className="sm:col-span-4">
-              <Input
-                type="text"
-                placeholder="Name (e.g. Tariq)"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                aria-label="New member display name"
-                required
-              />
+          <div className="mt-4 space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+            {/* Flow B: Registered Contact Lookup */}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <Label htmlFor="settings-lookup-contact">
+                  Find Registered Account (Email or Phone)
+                </Label>
+                {isDemoMode ? (
+                  <span className="text-[10px] text-slate-400">
+                    Demo: try{" "}
+                    <code className="font-mono">tariq@messledger.demo</code> or{" "}
+                    <code className="font-mono">hasan@messledger.demo</code>
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex gap-2">
+                <Input
+                  id="settings-lookup-contact"
+                  type="text"
+                  placeholder="tariq@gmail.com or 017..."
+                  value={lookupContactInput}
+                  onChange={(e) => {
+                    setLookupContactInput(e.target.value);
+                    setLookupError(null);
+                  }}
+                  className="flex-1 bg-white dark:bg-slate-900"
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={lookupLoading || !lookupContactInput.trim()}
+                  onClick={() => void handleLookupExistingUser()}
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  {lookupLoading ? "Checking..." : "Check Availability"}
+                </Button>
+              </div>
+              {lookupError ? (
+                <p className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-300">
+                  {lookupError}
+                </p>
+              ) : null}
+              {lookupStatus ? (
+                <div
+                  className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                    lookupStatus.kind === "available"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-300"
+                      : "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    {lookupStatus.kind === "available" ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    ) : null}
+                    {lookupStatus.text}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLookedUpUid(null);
+                      setLookupStatus(null);
+                      setLookupContactInput("");
+                    }}
+                    className="rounded p-0.5 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                    aria-label="Clear lookup"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : null}
             </div>
-            <div className="sm:col-span-3">
-              <Input
-                type="email"
-                placeholder="Email invite (optional)"
-                value={newEmail}
-                onChange={(e) => setNewEmail(e.target.value)}
-                aria-label="Optional member email invite"
-              />
-            </div>
-            <div className="sm:col-span-3">
-              <Input
-                type="tel"
-                placeholder="Phone 017... (opt)"
-                value={newPhone}
-                onChange={(e) => setNewPhone(e.target.value)}
-                aria-label="Optional member phone invite"
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <Button
-                type="submit"
-                variant="primary"
-                className="w-full"
-                disabled={addingMember}
-              >
-                <UserPlus className="h-3.5 w-3.5" />
-                Add
-              </Button>
-            </div>
-            {memberError ? (
-              <p className="text-xs text-rose-600 sm:col-span-12">
-                {memberError}
-              </p>
-            ) : null}
-          </form>
+
+            <form
+              onSubmit={(e) => void handleAddMember(e)}
+              className="grid grid-cols-1 gap-2 border-t border-slate-200/80 pt-2.5 sm:grid-cols-12 dark:border-slate-800"
+            >
+              <div className="sm:col-span-4">
+                <Input
+                  type="text"
+                  placeholder="Name (e.g. Tariq)"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  aria-label="New member display name"
+                  required
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <Input
+                  type="email"
+                  placeholder="Email invite (optional)"
+                  value={newEmail}
+                  onChange={(e) => {
+                    setNewEmail(e.target.value);
+                    setLookedUpUid(null);
+                  }}
+                  aria-label="Optional member email invite"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <Input
+                  type="tel"
+                  placeholder="Phone 017... (opt)"
+                  value={newPhone}
+                  onChange={(e) => {
+                    setNewPhone(e.target.value);
+                    setLookedUpUid(null);
+                  }}
+                  aria-label="Optional member phone invite"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <Button
+                  type="submit"
+                  variant={lookedUpUid ? "emerald" : "primary"}
+                  className="w-full"
+                  disabled={addingMember}
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {lookedUpUid ? "Attach" : "Add"}
+                </Button>
+              </div>
+              {memberError ? (
+                <p className="text-xs text-rose-600 sm:col-span-12">
+                  {memberError}
+                </p>
+              ) : null}
+            </form>
+          </div>
         ) : null}
 
         <div className="mt-4 divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -478,6 +663,11 @@ export function MessSettingsTab({
             const invitedEmail = emailInviteByMemberId.get(member.id);
             const invitedPhone = phoneInviteByMemberId.get(member.id);
             const isLinkedToMe = linkedMemberId === member.id;
+            const removalCheck = canRemoveMessMember({
+              mess,
+              targetMemberId: member.id,
+              memberships,
+            });
             return (
               <div key={member.id} className="py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -566,6 +756,21 @@ export function MessSettingsTab({
                       >
                         <Archive className="h-3.5 w-3.5" />
                         {member.status === "active" ? "Archive" : "Activate"}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={!removalCheck.ok}
+                        title={
+                          removalCheck.ok
+                            ? `Remove ${member.displayName} from current month & unlink account`
+                            : removalCheck.reason
+                        }
+                        onClick={() => setRemovingMember(member)}
+                        className="text-rose-600 hover:bg-rose-50 hover:text-rose-700 disabled:text-slate-400 dark:text-rose-400 dark:hover:bg-rose-950/30"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Remove
                       </Button>
                     </div>
                   ) : null}
@@ -1076,6 +1281,49 @@ export function MessSettingsTab({
             </div>
           ) : null}
         </Card>
+
+        {/* Member Self-Leave Control */}
+        <Card className="border-rose-200/70 p-4 sm:p-5 dark:border-rose-900/40">
+          <div className="flex items-center gap-2">
+            <LogOut className="h-4 w-4 text-rose-500" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Leave Mess Group
+            </h2>
+          </div>
+          {isRealManager ? (
+            <div className="mt-2 space-y-2.5 text-xs text-slate-500 dark:text-slate-400">
+              <p className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+                <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span>
+                  As the active Meal Manager (<strong>{mess.managerName}</strong>
+                  ), you must hand over the Manager role above before leaving{" "}
+                  <strong>{mess.name}</strong>.
+                </span>
+              </p>
+              <Button variant="secondary" size="sm" className="w-full" disabled>
+                <LogOut className="h-3.5 w-3.5" />
+                Hand Over Manager Role Before Leaving
+              </Button>
+            </div>
+          ) : (
+            <div className="mt-2 space-y-3">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Exit <strong>{mess.name}</strong> and unlock your account to
+                create or join another Mess. Existing meal &amp; deposit history
+                stays intact on this Mess&apos;s ledger.
+              </p>
+              <Button
+                variant="danger"
+                size="sm"
+                className="w-full"
+                onClick={() => setLeaveConfirmOpen(true)}
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Leave {mess.name}
+              </Button>
+            </div>
+          )}
+        </Card>
       </div>
       {/* Irreversible Manager Handover Confirmation Modal */}
       <DialogModal
@@ -1124,6 +1372,184 @@ export function MessSettingsTab({
               {submittingTransfer
                 ? "Sending Invite..."
                 : "Confirm & Send Handover Invite"}
+            </Button>
+          </div>
+        </div>
+      </DialogModal>
+
+      {/* Remove Member Confirmation Modal */}
+      <DialogModal
+        open={Boolean(removingMember)}
+        onOpenChange={(open) => {
+          if (!open) setRemovingMember(null);
+        }}
+        title={
+          removingMember
+            ? `Remove ${removingMember.displayName}?`
+            : "Remove Member"
+        }
+        description="Review current-month activity and account unlinking impact before continuing."
+        maxWidth="max-w-md"
+      >
+        {removingMember ? (
+          <div className="space-y-4">
+            {(() => {
+              const removalCheck = canRemoveMessMember({
+                mess,
+                targetMemberId: removingMember.id,
+                memberships,
+              });
+              const linkedAccount = removalCheck.ok
+                ? removalCheck.linkedMembership
+                : null;
+              const stats = activityByMemberId.get(removingMember.id);
+              const hasActivity =
+                Boolean(stats) &&
+                ((stats?.mealCount ?? 0) > 0 || (stats?.depositCount ?? 0) > 0);
+              return (
+                <>
+                  {hasActivity && stats ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                        <div className="space-y-1">
+                          <p className="font-bold">
+                            Active Financial &amp; Meal History This Month
+                          </p>
+                          <p>
+                            <strong>{removingMember.displayName}</strong> has{" "}
+                            <strong className="tabular-nums">
+                              {stats.mealCount} meals
+                            </strong>{" "}
+                            and{" "}
+                            <strong className="tabular-nums">
+                              {mess.currency}
+                              {stats.totalDeposit.toLocaleString()} (
+                              {stats.depositCount} deposits)
+                            </strong>{" "}
+                            in {activeMonthKey}. Removing permanently erases
+                            their meal row for this month and changes the live
+                            meal rate. Prefer{" "}
+                            <strong>Archive Instead (Keep History)</strong> if
+                            settling accounts.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                    {linkedAccount ? (
+                      <span>
+                        Removing permanently deletes this roster slot and
+                        unlinks{" "}
+                        <strong>{linkedAccount.displayName}&apos;s</strong>{" "}
+                        account so they are free to create or join another Mess.
+                      </span>
+                    ) : (
+                      <span>
+                        Removing permanently deletes this unlinked roster slot,
+                        its current-month meal row, and any pending invites.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() => setRemovingMember(null)}
+                    >
+                      Cancel
+                    </Button>
+                    {removingMember.status === "active" ? (
+                      <Button
+                        type="button"
+                        variant="emerald"
+                        disabled={removingSubmitting}
+                        onClick={async () => {
+                          setRemovingSubmitting(true);
+                          try {
+                            await onToggleMemberStatus(removingMember);
+                            setRemovingMember(null);
+                          } finally {
+                            setRemovingSubmitting(false);
+                          }
+                        }}
+                      >
+                        <Archive className="h-3.5 w-3.5" />
+                        Archive Instead (Keep History)
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      variant="danger"
+                      disabled={removingSubmitting}
+                      onClick={async () => {
+                        setRemovingSubmitting(true);
+                        try {
+                          const ok = await onRemoveMember(removingMember);
+                          if (ok) setRemovingMember(null);
+                        } finally {
+                          setRemovingSubmitting(false);
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {removingSubmitting
+                        ? "Removing..."
+                        : "Remove Permanently"}
+                    </Button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        ) : null}
+      </DialogModal>
+
+      {/* Self-Leave Confirmation Modal */}
+      <DialogModal
+        open={leaveConfirmOpen}
+        onOpenChange={setLeaveConfirmOpen}
+        title={`Leave ${mess.name}?`}
+        description="Your access will end immediately and your account will be unlocked."
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="rounded-xl border border-rose-200 bg-rose-50/80 p-3.5 text-xs text-rose-900 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-200">
+            <p>
+              Leaving <strong>{mess.name}</strong> revokes your access to this
+              workspace and unlocks your account so you can{" "}
+              <strong>create a new Mess</strong> or{" "}
+              <strong>join another group</strong>. Your historical meal counts
+              and deposits remain recorded for transparency.
+            </p>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => setLeaveConfirmOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              disabled={leavingSubmitting}
+              onClick={async () => {
+                setLeavingSubmitting(true);
+                try {
+                  const ok = await onLeaveMess();
+                  if (ok) setLeaveConfirmOpen(false);
+                } finally {
+                  setLeavingSubmitting(false);
+                }
+              }}
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              {leavingSubmitting ? "Leaving..." : "Confirm Leave Mess"}
             </Button>
           </div>
         </div>

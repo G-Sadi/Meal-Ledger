@@ -4,9 +4,11 @@ import React, { useMemo, useState } from "react";
 import {
   FileSpreadsheet,
   History,
+  LogOut,
   Receipt,
   Settings,
   ShoppingBasket,
+  UserMinus,
   UserPlus,
   Utensils,
   Wallet,
@@ -26,6 +28,8 @@ function matchesFilter(action: AuditActionType, filter: LogFilter): boolean {
   return (
     action === "member_added" ||
     action === "member_updated" ||
+    action === "member_removed" ||
+    action === "member_left" ||
     action === "csv_imported" ||
     action === "month_created" ||
     action === "settings_updated" ||
@@ -44,6 +48,10 @@ function getActionIcon(action: AuditActionType) {
     return <Receipt className="h-3.5 w-3.5 text-sky-500" />;
   if (action === "csv_imported")
     return <FileSpreadsheet className="h-3.5 w-3.5 text-violet-500" />;
+  if (action === "member_removed")
+    return <UserMinus className="h-3.5 w-3.5 text-rose-500" />;
+  if (action === "member_left")
+    return <LogOut className="h-3.5 w-3.5 text-amber-500" />;
   if (action.startsWith("member_"))
     return <UserPlus className="h-3.5 w-3.5 text-indigo-500" />;
   return <Settings className="h-3.5 w-3.5 text-slate-500" />;

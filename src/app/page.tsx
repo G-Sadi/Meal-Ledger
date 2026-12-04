@@ -11,12 +11,14 @@ import { useAuth } from "@/hooks/use-auth";
 import { useMessWorkspace } from "@/hooks/use-mess-workspace";
 
 export default function HomePage() {
-  const { mode, authPortal, messRefs } = useAuth();
+  const { mode, authPortal, activeMessId, profileLoaded } = useAuth();
   const { isDemoMode, mess, loading, realRole } = useMessWorkspace();
 
   if (
     mode === "loading" ||
-    (!isDemoMode && messRefs.length > 0 && loading && !mess)
+    (!isDemoMode &&
+      mode === "live" &&
+      (!profileLoaded || (Boolean(activeMessId) && loading && !mess)))
   ) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 dark:bg-slate-950">
@@ -29,7 +31,7 @@ export default function HomePage() {
     return <AuthScreen />;
   }
 
-  if (!isDemoMode && !loading && !mess) {
+  if (!isDemoMode && (!activeMessId || (!loading && !mess))) {
     return <MessOnboardingScreen />;
   }
 
