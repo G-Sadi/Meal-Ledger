@@ -575,7 +575,7 @@ export function MessDashboard() {
             onDeductBazarClick={() => openAddBazar(undefined, "deduction")}
             onManageBazarEntries={() => setActiveTab("bazar")}
             onAddDepositClick={() => openAddDeposit(undefined, "deposit")}
-            onDeductDepositClick={() => openAddDeposit(undefined, "refund")}
+            onEditDepositsClick={() => setActiveTab("deposits")}
           />
         </div>
 
