@@ -2,6 +2,7 @@ import { formatDateIso, formatMonthLabel, getDaysInMonth } from "@/lib/meal-math
 import type {
   AuditLogEntry,
   BazarEntry,
+  ContactDirectoryEntry,
   DepositEntry,
   EmailInvite,
   ManagerTransfer,
@@ -17,6 +18,7 @@ export interface DemoStoreState {
   mess: MessWorkspace;
   memberships: MessMembership[];
   members: RosterMember[];
+  demoContacts: ContactDirectoryEntry[];
   emailInvites: EmailInvite[];
   phoneInvites: PhoneInvite[];
   managerTransfers: ManagerTransfer[];
@@ -517,10 +519,78 @@ export function createInitialDemoState(): DemoStoreState {
     },
   ];
 
+  const demoContacts: ContactDirectoryEntry[] = [
+    {
+      contactKey: "email:sadi@messledger.demo",
+      uid: "demo-manager-uid",
+      displayName: "Sadi",
+      contactType: "email",
+      activeMessId: "demo-mess-dhaka-4b",
+      updatedAt: NOW,
+    },
+    {
+      contactKey: "phone:+8801711111111",
+      uid: "demo-manager-uid",
+      displayName: "Sadi",
+      contactType: "phone",
+      activeMessId: "demo-mess-dhaka-4b",
+      updatedAt: NOW,
+    },
+    {
+      contactKey: "email:rafiq@messledger.demo",
+      uid: "demo-member-uid",
+      displayName: "Rafiq",
+      contactType: "email",
+      activeMessId: "demo-mess-dhaka-4b",
+      updatedAt: NOW,
+    },
+    {
+      contactKey: "phone:+8801722222222",
+      uid: "demo-member-uid",
+      displayName: "Rafiq",
+      contactType: "phone",
+      activeMessId: "demo-mess-dhaka-4b",
+      updatedAt: NOW,
+    },
+    {
+      contactKey: "email:tariq@messledger.demo",
+      uid: "demo-tariq-uid",
+      displayName: "Tariq",
+      contactType: "email",
+      activeMessId: null,
+      updatedAt: NOW,
+    },
+    {
+      contactKey: "phone:+8801733333333",
+      uid: "demo-tariq-uid",
+      displayName: "Tariq",
+      contactType: "phone",
+      activeMessId: null,
+      updatedAt: NOW,
+    },
+    {
+      contactKey: "email:hasan@messledger.demo",
+      uid: "demo-hasan-uid",
+      displayName: "Hasan",
+      contactType: "email",
+      activeMessId: "demo-other-mess-99",
+      updatedAt: NOW,
+    },
+    {
+      contactKey: "phone:+8801744444444",
+      uid: "demo-hasan-uid",
+      displayName: "Hasan",
+      contactType: "phone",
+      activeMessId: "demo-other-mess-99",
+      updatedAt: NOW,
+    },
+  ];
+
   return {
     mess,
     memberships,
     members,
+    demoContacts,
     emailInvites: [],
     phoneInvites: [],
     managerTransfers: [],

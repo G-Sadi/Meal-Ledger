@@ -29,9 +29,11 @@ import {
   findPendingPhoneInvites,
   joinMessByEmailInvite,
   joinMessByPhoneInvite,
+  syncUserContactDirectory,
   timestampToMillis,
   upsertUserProfile,
 } from "@/lib/firestore-service";
+import { assertUserNotInMess } from "@/lib/mess-lock";
 import { normalizePhoneNumber } from "@/lib/phone";
 import type {
   AuthPortalMode,
@@ -78,6 +80,7 @@ interface AuthContextValue {
   exitDemoMode: () => void;
   messRefs: UserMessRef[];
   activeMessId: string | null;
+  profileLoaded: boolean;
   pendingEmailInvites: EmailInvite[];
   pendingPhoneInvites: PhoneInvite[];
   pendingManagerTransfers: ManagerTransfer[];
@@ -166,6 +169,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
   const [messRefs, setMessRefs] = useState<UserMessRef[]>([]);
   const [activeMessId, setActiveMessId] = useState<string | null>(null);
+  const [profileLoaded, setProfileLoaded] = useState(!firebaseConfigured);
+  const prevSyncedContactMessRef = useRef<{
+    uid: string;
+    activeMessId: string | null;
+  } | null>(null);
   const [pendingEmailInvites, setPendingEmailInvites] = useState<EmailInvite[]>(
     [],
   );
@@ -209,6 +217,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setAuthReady(true);
       if (firebaseUser) {
         setIsDemo(false);
+        setProfileLoaded(false);
+        prevSyncedContactMessRef.current = null;
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem("messledger_has_account", "1");
+        }
         void upsertUserProfile(clients.db, {
           uid: firebaseUser.uid,
           email: firebaseUser.email,
@@ -241,6 +254,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         setMessRefs([]);
         setActiveMessId(null);
+        setProfileLoaded(true);
+        prevSyncedContactMessRef.current = null;
         setPendingEmailInvites([]);
         setPendingPhoneInvites([]);
         setPendingManagerTransfers([]);
@@ -259,10 +274,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       (snap) => {
         if (snap.exists()) {
           const data = snap.data();
-          setActiveMessId(
-            typeof data.activeMessId === "string" ? data.activeMessId : null,
-          );
+          const nextActiveMessId =
+            typeof data.activeMessId === "string" ? data.activeMessId : null;
+          setActiveMessId(nextActiveMessId);
+          setProfileLoaded(true);
+
+          const prevSync = prevSyncedContactMessRef.current;
+          if (
+            !prevSync ||
+            prevSync.uid !== user.uid ||
+            prevSync.activeMessId !== nextActiveMessId
+          ) {
+            prevSyncedContactMessRef.current = {
+              uid: user.uid,
+              activeMessId: nextActiveMessId,
+            };
+            const resolvedName =
+              typeof data.displayName === "string" && data.displayName.trim()
+                ? data.displayName.trim()
+                : user.displayName || user.email?.split("@")[0] || "Mess User";
+            const resolvedEmail =
+              typeof data.email === "string" ? data.email : user.email;
+            const resolvedPhone =
+              typeof data.phoneNumber === "string"
+                ? data.phoneNumber
+                : user.phoneNumber;
+            void syncUserContactDirectory(clients.db, {
+              uid: user.uid,
+              displayName: resolvedName,
+              email: resolvedEmail,
+              phoneNumber: resolvedPhone,
+              activeMessId: nextActiveMessId,
+            }).catch(() => {});
+          }
+        } else {
+          setActiveMessId(null);
+          setProfileLoaded(true);
         }
+      },
+      () => {
+        setProfileLoaded(true);
       },
     );
 
@@ -485,6 +536,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (invite: EmailInvite) => {
       const clients = getFirebaseClients();
       if (!clients || !user) return;
+      const activeName =
+        messRefs.find((r) => r.messId === activeMessId)?.messName ?? null;
+      const check = assertUserNotInMess({
+        activeMessId,
+        activeMessName: activeName,
+        actionLabel: "accept an email Mess invite",
+      });
+      if (!check.ok) {
+        throw new Error(check.reason);
+      }
       await joinMessByEmailInvite(clients.db, {
         uid: user.uid,
         displayName:
@@ -495,13 +556,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         prev.filter((item) => item.messId !== invite.messId),
       );
     },
-    [user],
+    [activeMessId, messRefs, user],
   );
 
   const acceptPhoneInvite = useCallback(
     async (invite: PhoneInvite) => {
       const clients = getFirebaseClients();
       if (!clients || !user) return;
+      const activeName =
+        messRefs.find((r) => r.messId === activeMessId)?.messName ?? null;
+      const check = assertUserNotInMess({
+        activeMessId,
+        activeMessName: activeName,
+        actionLabel: "accept a phone Mess invite",
+      });
+      if (!check.ok) {
+        throw new Error(check.reason);
+      }
       await joinMessByPhoneInvite(clients.db, {
         uid: user.uid,
         displayName:
@@ -512,7 +583,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         prev.filter((item) => item.messId !== invite.messId),
       );
     },
-    [user],
+    [activeMessId, messRefs, user],
   );
 
   const signOut = useCallback(async () => {
@@ -549,8 +620,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         exitDemoMode,
         messRefs,
         activeMessId,
-        pendingEmailInvites,
-        pendingPhoneInvites,
+        profileLoaded,
+        pendingEmailInvites: activeMessId ? [] : pendingEmailInvites,
+        pendingPhoneInvites: activeMessId ? [] : pendingPhoneInvites,
         pendingManagerTransfers,
         refreshPendingTransfers,
         phoneOtpPending,

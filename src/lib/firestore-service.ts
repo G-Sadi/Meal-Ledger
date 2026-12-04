@@ -14,6 +14,11 @@ import {
   writeBatch,
   type Firestore,
 } from "firebase/firestore";
+import {
+  buildUserContactKeys,
+  parseContactLookupInput,
+  type ParsedContactLookup,
+} from "@/lib/contact-directory";
 import type { ParsedMessCsv } from "@/lib/csv-parser";
 import { isMatchingTransferRecipient } from "@/lib/handover-logic";
 import {
@@ -22,6 +27,12 @@ import {
   formatMonthLabel,
   getDaysInMonth,
 } from "@/lib/meal-math";
+import {
+  assertUserNotInMess,
+  canAddRegisteredUserToMess,
+  canLeaveMess,
+  canRemoveMessMember,
+} from "@/lib/mess-lock";
 import { normalizePhoneNumber } from "@/lib/phone";
 import {
   generateHandoverCode,
@@ -32,13 +43,16 @@ import {
 import type {
   AuditActionType,
   BazarEntryKind,
+  ContactDirectoryEntry,
   CurrencySymbol,
   DepositEntryKind,
   EmailInvite,
+  InitialRoommateInput,
   ManagerTransfer,
   MealDaysMap,
   MealType,
   MemberStatus,
+  MessMembership,
   MessWorkspace,
   PhoneInvite,
   RosterMember,
@@ -58,6 +72,138 @@ export function timestampToMillis(value: unknown): number {
     return (value as { toMillis: () => number }).toMillis();
   }
   return Date.now();
+}
+
+export async function lookupContactInDirectory(
+  db: Firestore,
+  rawContact: string,
+): Promise<{
+  parsed: ParsedContactLookup;
+  entry: ContactDirectoryEntry | null;
+}> {
+  const parsed = parseContactLookupInput(rawContact);
+  if (!parsed) {
+    throw new Error(
+      "Enter a valid email address or phone number (e.g. name@example.com or 01712345678).",
+    );
+  }
+  const snap = await getDoc(doc(db, "contactDirectory", parsed.contactKey));
+  if (!snap.exists()) {
+    return { parsed, entry: null };
+  }
+  const data = snap.data();
+  return {
+    parsed,
+    entry: {
+      contactKey: snap.id,
+      uid: String(data.uid ?? ""),
+      displayName: String(data.displayName ?? "Registered User"),
+      contactType: data.contactType === "phone" ? "phone" : "email",
+      activeMessId:
+        typeof data.activeMessId === "string" ? data.activeMessId : null,
+      updatedAt: timestampToMillis(data.updatedAt),
+    },
+  };
+}
+
+export async function syncUserContactDirectory(
+  db: Firestore,
+  params: {
+    uid: string;
+    displayName: string;
+    email?: string | null;
+    phoneNumber?: string | null;
+    activeMessId: string | null;
+  },
+): Promise<void> {
+  const keys = buildUserContactKeys({
+    email: params.email,
+    phoneNumber: params.phoneNumber,
+  });
+  if (keys.length === 0) return;
+
+  const batch = writeBatch(db);
+  for (const item of keys) {
+    batch.set(doc(db, "contactDirectory", item.contactKey), {
+      uid: params.uid,
+      displayName: params.displayName.trim() || "Mess User",
+      contactType: item.contactType,
+      activeMessId: params.activeMessId,
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+}
+
+export async function syncMyPrivateMemberContact(
+  db: Firestore,
+  params: {
+    messId: string;
+    uid: string;
+    email?: string | null;
+    phoneNumber?: string | null;
+  },
+): Promise<void> {
+  const keys = buildUserContactKeys({
+    email: params.email,
+    phoneNumber: params.phoneNumber,
+  });
+  await setDoc(
+    doc(db, "messes", params.messId, "privateMemberContacts", params.uid),
+    {
+      uid: params.uid,
+      contactKeys: keys.map((k) => k.contactKey),
+      updatedAt: serverTimestamp(),
+    },
+  );
+}
+
+async function fetchUserLockState(
+  db: Firestore,
+  uid: string,
+): Promise<{
+  exists: boolean;
+  displayName: string;
+  email: string | null;
+  phoneNumber: string | null;
+  activeMessId: string | null;
+  activeMessName: string | null;
+}> {
+  const userSnap = await getDoc(doc(db, "users", uid));
+  if (!userSnap.exists()) {
+    return {
+      exists: false,
+      displayName: "Mess User",
+      email: null,
+      phoneNumber: null,
+      activeMessId: null,
+      activeMessName: null,
+    };
+  }
+  const data = userSnap.data();
+  const activeMessId =
+    typeof data.activeMessId === "string" ? data.activeMessId : null;
+  let activeMessName: string | null = null;
+  if (activeMessId) {
+    const refSnap = await getDoc(doc(db, "users", uid, "messRefs", activeMessId));
+    if (refSnap.exists()) {
+      const refName = refSnap.data().messName;
+      if (typeof refName === "string" && refName.trim()) {
+        activeMessName = refName.trim();
+      }
+    }
+  }
+  return {
+    exists: true,
+    displayName:
+      typeof data.displayName === "string" && data.displayName.trim()
+        ? data.displayName.trim()
+        : "Mess User",
+    email: typeof data.email === "string" ? data.email : null,
+    phoneNumber: typeof data.phoneNumber === "string" ? data.phoneNumber : null,
+    activeMessId,
+    activeMessName,
+  };
 }
 
 export async function upsertUserProfile(
@@ -89,11 +235,27 @@ export async function upsertUserProfile(
     lowerEmail?.split("@")[0] ||
     "Mess User";
 
+  const resolvedEmail = existing.exists()
+    ? (lowerEmail ??
+      (typeof existingData?.email === "string" ? existingData.email : null))
+    : lowerEmail;
+  const resolvedPhone = existing.exists()
+    ? (normalizedPhone ??
+      (typeof existingData?.phoneNumber === "string"
+        ? existingData.phoneNumber
+        : null))
+    : normalizedPhone;
+  const resolvedActiveMessId =
+    existing.exists() && typeof existingData?.activeMessId === "string"
+      ? existingData.activeMessId
+      : null;
+
+  const batch = writeBatch(db);
   if (!existing.exists()) {
-    await setDoc(userRef, {
+    batch.set(userRef, {
       uid: user.uid,
-      email: lowerEmail,
-      phoneNumber: normalizedPhone,
+      email: resolvedEmail,
+      phoneNumber: resolvedPhone,
       displayName,
       photoURL: user.photoURL ?? null,
       activeMessId: null,
@@ -101,21 +263,38 @@ export async function upsertUserProfile(
       updatedAt: serverTimestamp(),
     });
   } else {
-    const resolvedEmail =
-      lowerEmail ??
-      (typeof existingData?.email === "string" ? existingData.email : null);
-    const resolvedPhone =
-      normalizedPhone ??
-      (typeof existingData?.phoneNumber === "string"
-        ? existingData.phoneNumber
-        : null);
-    await updateDoc(userRef, {
+    batch.update(userRef, {
       email: resolvedEmail,
       phoneNumber: resolvedPhone,
       displayName,
       photoURL: user.photoURL ?? existingData?.photoURL ?? null,
       updatedAt: serverTimestamp(),
     });
+  }
+
+  const keys = buildUserContactKeys({
+    email: resolvedEmail,
+    phoneNumber: resolvedPhone,
+  });
+  for (const item of keys) {
+    batch.set(doc(db, "contactDirectory", item.contactKey), {
+      uid: user.uid,
+      displayName,
+      contactType: item.contactType,
+      activeMessId: resolvedActiveMessId,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  await batch.commit();
+
+  if (resolvedActiveMessId && keys.length > 0) {
+    void syncMyPrivateMemberContact(db, {
+      messId: resolvedActiveMessId,
+      uid: user.uid,
+      email: resolvedEmail,
+      phoneNumber: resolvedPhone,
+    }).catch(() => {});
   }
 }
 
@@ -185,36 +364,183 @@ function buildEmptyDaysMap(year: number, month: number): MealDaysMap {
   return days;
 }
 
+export async function attachRegisteredUserToMessMember(
+  db: Firestore,
+  params: {
+    messId: string;
+    messName: string;
+    targetUid: string;
+    memberId: string;
+    fallbackDisplayName?: string;
+    joinSource?: "manager_added" | "creator";
+  },
+): Promise<void> {
+  const targetUserRef = doc(db, "users", params.targetUid);
+  const membershipRef = doc(
+    db,
+    "messes",
+    params.messId,
+    "memberships",
+    params.targetUid,
+  );
+  const [targetUserSnap, membershipSnap] = await Promise.all([
+    getDoc(targetUserRef),
+    getDoc(membershipRef),
+  ]);
+
+  if (!targetUserSnap.exists()) {
+    throw new Error("Registered user profile was not found.");
+  }
+
+  const targetData = targetUserSnap.data();
+  const targetDisplayName =
+    typeof targetData.displayName === "string" && targetData.displayName.trim()
+      ? targetData.displayName.trim()
+      : params.fallbackDisplayName?.trim() || "Member";
+  const targetActiveMessId =
+    typeof targetData.activeMessId === "string" ? targetData.activeMessId : null;
+
+  const lockCheck = canAddRegisteredUserToMess(
+    {
+      uid: params.targetUid,
+      displayName: targetDisplayName,
+      activeMessId: targetActiveMessId,
+    },
+    params.messId,
+  );
+  if (!lockCheck.ok) {
+    throw new Error(lockCheck.reason);
+  }
+
+  const targetEmail =
+    typeof targetData.email === "string" ? targetData.email : null;
+  const targetPhone =
+    typeof targetData.phoneNumber === "string" ? targetData.phoneNumber : null;
+  const contactKeys = buildUserContactKeys({
+    email: targetEmail,
+    phoneNumber: targetPhone,
+  });
+
+  const batch = writeBatch(db);
+  if (!membershipSnap.exists()) {
+    batch.set(membershipRef, {
+      uid: params.targetUid,
+      role: "member",
+      displayName: targetDisplayName,
+      linkedMemberId: params.memberId,
+      joinSource: params.joinSource ?? "manager_added",
+      inviteCodeUsed: null,
+      joinedAt: serverTimestamp(),
+    });
+  } else {
+    batch.update(membershipRef, {
+      linkedMemberId:
+        membershipSnap.data().linkedMemberId ?? params.memberId,
+    });
+  }
+
+  batch.set(doc(db, "users", params.targetUid, "messRefs", params.messId), {
+    messId: params.messId,
+    messName: params.messName.trim(),
+    role: membershipSnap.exists()
+      ? String(membershipSnap.data().role ?? "member")
+      : "member",
+    joinedAt: serverTimestamp(),
+  });
+
+  batch.update(targetUserRef, {
+    activeMessId: params.messId,
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(
+    doc(db, "messes", params.messId, "privateMemberContacts", params.targetUid),
+    {
+      uid: params.targetUid,
+      contactKeys: contactKeys.map((k) => k.contactKey),
+      updatedAt: serverTimestamp(),
+    },
+  );
+
+  for (const item of contactKeys) {
+    batch.set(doc(db, "contactDirectory", item.contactKey), {
+      uid: params.targetUid,
+      displayName: targetDisplayName,
+      contactType: item.contactType,
+      activeMessId: params.messId,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  await batch.commit();
+}
+
 export async function createMessWorkspace(
   db: Firestore,
   params: {
     uid: string;
     managerName: string;
+    managerEmail?: string | null;
+    managerPhone?: string | null;
     name: string;
     currency: CurrencySymbol;
     initialMemberNames?: string[];
+    initialRoommates?: InitialRoommateInput[];
   },
-): Promise<string> {
+): Promise<{ messId: string; warnings: string[] }> {
+  const lockState = await fetchUserLockState(db, params.uid);
+  const lockCheck = assertUserNotInMess({
+    activeMessId: lockState.activeMessId,
+    activeMessName: lockState.activeMessName,
+    actionLabel: "create a new Mess",
+  });
+  if (!lockCheck.ok) {
+    throw new Error(lockCheck.reason);
+  }
+
   const messRef = doc(collection(db, "messes"));
   const messId = messRef.id;
+  const messNameTrimmed = params.name.trim();
+  const managerNameTrimmed = params.managerName.trim() || lockState.displayName;
   const inviteCode = generateInviteCode();
   const now = new Date();
   const year = now.getFullYear();
   const month = now.getMonth() + 1;
   const monthKey = formatMonthKey(year, month);
 
-  const memberNames =
-    params.initialMemberNames && params.initialMemberNames.length > 0
-      ? params.initialMemberNames
-      : [params.managerName];
+  interface PlannedRosterRow {
+    displayName: string;
+    roommate?: InitialRoommateInput;
+  }
+
+  const plannedRows: PlannedRosterRow[] = [];
+  if (params.initialRoommates) {
+    plannedRows.push({ displayName: managerNameTrimmed });
+    for (const r of params.initialRoommates) {
+      const cleanedName = r.displayName.trim();
+      if (!cleanedName) continue;
+      if (r.registeredUid && r.registeredUid === params.uid) continue;
+      plannedRows.push({ displayName: cleanedName, roommate: r });
+    }
+  } else if (params.initialMemberNames && params.initialMemberNames.length > 0) {
+    for (const rawName of params.initialMemberNames) {
+      const cleaned = rawName.trim();
+      if (cleaned) plannedRows.push({ displayName: cleaned });
+    }
+    if (plannedRows.length === 0) {
+      plannedRows.push({ displayName: managerNameTrimmed });
+    }
+  } else {
+    plannedRows.push({ displayName: managerNameTrimmed });
+  }
 
   const batch = writeBatch(db);
 
   batch.set(messRef, {
-    name: params.name.trim(),
+    name: messNameTrimmed,
     currency: params.currency,
     managerUid: params.uid,
-    managerName: params.managerName.trim(),
+    managerName: managerNameTrimmed,
     inviteCode,
     inviteActive: true,
     lastTransferId: null,
@@ -225,7 +551,7 @@ export async function createMessWorkspace(
   batch.set(doc(db, "invites", inviteCode), {
     code: inviteCode,
     messId,
-    messName: params.name.trim(),
+    messName: messNameTrimmed,
     managerUid: params.uid,
     active: true,
     createdAt: serverTimestamp(),
@@ -233,10 +559,13 @@ export async function createMessWorkspace(
 
   const usedIds = new Set<string>();
   const createdMemberIds: string[] = [];
+  const deferredRegisteredAttachments: Array<{
+    memberId: string;
+    roommate: InitialRoommateInput;
+  }> = [];
 
-  memberNames.forEach((rawName, idx) => {
-    const displayName = rawName.trim();
-    if (!displayName) return;
+  plannedRows.forEach((row, idx) => {
+    const displayName = row.displayName;
     let candidateId = slugifyMemberId(displayName);
     let suffix = 2;
     while (usedIds.has(candidateId)) {
@@ -264,12 +593,43 @@ export async function createMessWorkspace(
         updatedAt: serverTimestamp(),
       },
     );
+
+    const roommate = row.roommate;
+    if (roommate?.registeredUid) {
+      deferredRegisteredAttachments.push({
+        memberId: candidateId,
+        roommate,
+      });
+    } else if (roommate) {
+      const lowerEmail = roommate.email?.trim().toLowerCase();
+      if (lowerEmail) {
+        batch.set(doc(db, "messes", messId, "emailInvites", lowerEmail), {
+          email: lowerEmail,
+          memberId: candidateId,
+          messId,
+          messName: messNameTrimmed,
+          createdAt: serverTimestamp(),
+        });
+      }
+      const normalizedPhone = roommate.phone?.trim()
+        ? normalizePhoneNumber(roommate.phone)
+        : null;
+      if (normalizedPhone) {
+        batch.set(doc(db, "messes", messId, "phoneInvites", normalizedPhone), {
+          phoneNumber: normalizedPhone,
+          memberId: candidateId,
+          messId,
+          messName: messNameTrimmed,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
   });
 
   batch.set(doc(db, "messes", messId, "memberships", params.uid), {
     uid: params.uid,
     role: "manager",
-    displayName: params.managerName.trim(),
+    displayName: managerNameTrimmed,
     linkedMemberId: createdMemberIds[0] ?? null,
     joinSource: "creator",
     inviteCodeUsed: null,
@@ -278,15 +638,41 @@ export async function createMessWorkspace(
 
   batch.set(doc(db, "users", params.uid, "messRefs", messId), {
     messId,
-    messName: params.name.trim(),
+    messName: messNameTrimmed,
     role: "manager",
     joinedAt: serverTimestamp(),
   });
 
-  batch.set(doc(db, "users", params.uid), {
-    activeMessId: messId,
-    updatedAt: serverTimestamp(),
-  }, { merge: true });
+  batch.set(
+    doc(db, "users", params.uid),
+    {
+      activeMessId: messId,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  const creatorContactKeys = buildUserContactKeys({
+    email: params.managerEmail ?? lockState.email,
+    phoneNumber: params.managerPhone ?? lockState.phoneNumber,
+  });
+  batch.set(
+    doc(db, "messes", messId, "privateMemberContacts", params.uid),
+    {
+      uid: params.uid,
+      contactKeys: creatorContactKeys.map((k) => k.contactKey),
+      updatedAt: serverTimestamp(),
+    },
+  );
+  for (const item of creatorContactKeys) {
+    batch.set(doc(db, "contactDirectory", item.contactKey), {
+      uid: params.uid,
+      displayName: managerNameTrimmed,
+      contactType: item.contactType,
+      activeMessId: messId,
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   batch.set(doc(db, "messes", messId, "months", monthKey), {
     monthKey,
@@ -294,7 +680,7 @@ export async function createMessWorkspace(
     month,
     label: formatMonthLabel(year, month),
     managerUid: params.uid,
-    managerName: params.managerName.trim(),
+    managerName: managerNameTrimmed,
     utilityConfig: {
       gasBill: 0,
       khalaBill: 0,
@@ -313,15 +699,36 @@ export async function createMessWorkspace(
   batch.set(logRef, {
     monthKey,
     action: "month_created" satisfies AuditActionType,
-    summary: `Created workspace "${params.name.trim()}" (${formatMonthLabel(year, month)})`,
+    summary: `Created workspace "${messNameTrimmed}" (${formatMonthLabel(year, month)})`,
     actorUid: params.uid,
-    actorName: params.managerName.trim(),
+    actorName: managerNameTrimmed,
     metadata: { monthKey },
     createdAt: serverTimestamp(),
   });
 
   await batch.commit();
-  return messId;
+
+  const warnings: string[] = [];
+  for (const item of deferredRegisteredAttachments) {
+    try {
+      await attachRegisteredUserToMessMember(db, {
+        messId,
+        messName: messNameTrimmed,
+        targetUid: item.roommate.registeredUid!,
+        memberId: item.memberId,
+        fallbackDisplayName: item.roommate.displayName,
+        joinSource: "manager_added",
+      });
+    } catch (err) {
+      warnings.push(
+        err instanceof Error
+          ? `${item.roommate.displayName}: ${err.message}`
+          : `Could not attach ${item.roommate.displayName}.`,
+      );
+    }
+  }
+
+  return { messId, warnings };
 }
 
 export async function joinMessByInviteCode(
@@ -332,6 +739,16 @@ export async function joinMessByInviteCode(
     inviteCode: string;
   },
 ): Promise<{ messId: string; messName: string }> {
+  const lockState = await fetchUserLockState(db, params.uid);
+  const lockCheck = assertUserNotInMess({
+    activeMessId: lockState.activeMessId,
+    activeMessName: lockState.activeMessName,
+    actionLabel: "join another Mess",
+  });
+  if (!lockCheck.ok) {
+    throw new Error(lockCheck.reason);
+  }
+
   const code = params.inviteCode.trim().toUpperCase();
   const inviteSnap = await getDoc(doc(db, "invites", code));
   if (!inviteSnap.exists()) {
@@ -349,12 +766,18 @@ export async function joinMessByInviteCode(
   const membershipRef = doc(db, "messes", messId, "memberships", params.uid);
   const existingMembership = await getDoc(membershipRef);
 
+  const contactKeys = buildUserContactKeys({
+    email: lockState.email,
+    phoneNumber: lockState.phoneNumber,
+  });
+  const trimmedName = params.displayName.trim() || lockState.displayName;
+
   const batch = writeBatch(db);
   if (!existingMembership.exists()) {
     batch.set(membershipRef, {
       uid: params.uid,
       role: "member",
-      displayName: params.displayName.trim(),
+      displayName: trimmedName,
       linkedMemberId: null,
       joinSource: "invite_code",
       inviteCodeUsed: code,
@@ -377,6 +800,21 @@ export async function joinMessByInviteCode(
     { merge: true },
   );
 
+  batch.set(doc(db, "messes", messId, "privateMemberContacts", params.uid), {
+    uid: params.uid,
+    contactKeys: contactKeys.map((k) => k.contactKey),
+    updatedAt: serverTimestamp(),
+  });
+  for (const item of contactKeys) {
+    batch.set(doc(db, "contactDirectory", item.contactKey), {
+      uid: params.uid,
+      displayName: trimmedName,
+      contactType: item.contactType,
+      activeMessId: messId,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
   await batch.commit();
   return { messId, messName };
 }
@@ -390,15 +828,30 @@ export async function joinMessByEmailInvite(
   },
 ): Promise<void> {
   const { uid, displayName, invite } = params;
+  const lockState = await fetchUserLockState(db, uid);
+  const lockCheck = assertUserNotInMess({
+    activeMessId: lockState.activeMessId,
+    activeMessName: lockState.activeMessName,
+    actionLabel: "accept an email Mess invite",
+  });
+  if (!lockCheck.ok) {
+    throw new Error(lockCheck.reason);
+  }
+
   const membershipRef = doc(db, "messes", invite.messId, "memberships", uid);
   const existing = await getDoc(membershipRef);
+  const contactKeys = buildUserContactKeys({
+    email: lockState.email,
+    phoneNumber: lockState.phoneNumber,
+  });
+  const trimmedName = displayName.trim() || lockState.displayName;
 
   const batch = writeBatch(db);
   if (!existing.exists()) {
     batch.set(membershipRef, {
       uid,
       role: "member",
-      displayName: displayName.trim(),
+      displayName: trimmedName,
       linkedMemberId: invite.memberId || null,
       joinSource: "email_invite",
       inviteCodeUsed: null,
@@ -421,6 +874,21 @@ export async function joinMessByEmailInvite(
     { merge: true },
   );
 
+  batch.set(doc(db, "messes", invite.messId, "privateMemberContacts", uid), {
+    uid,
+    contactKeys: contactKeys.map((k) => k.contactKey),
+    updatedAt: serverTimestamp(),
+  });
+  for (const item of contactKeys) {
+    batch.set(doc(db, "contactDirectory", item.contactKey), {
+      uid,
+      displayName: trimmedName,
+      contactType: item.contactType,
+      activeMessId: invite.messId,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
   await batch.commit();
 }
 
@@ -433,15 +901,30 @@ export async function joinMessByPhoneInvite(
   },
 ): Promise<void> {
   const { uid, displayName, invite } = params;
+  const lockState = await fetchUserLockState(db, uid);
+  const lockCheck = assertUserNotInMess({
+    activeMessId: lockState.activeMessId,
+    activeMessName: lockState.activeMessName,
+    actionLabel: "accept a phone Mess invite",
+  });
+  if (!lockCheck.ok) {
+    throw new Error(lockCheck.reason);
+  }
+
   const membershipRef = doc(db, "messes", invite.messId, "memberships", uid);
   const existing = await getDoc(membershipRef);
+  const contactKeys = buildUserContactKeys({
+    email: lockState.email,
+    phoneNumber: lockState.phoneNumber,
+  });
+  const trimmedName = displayName.trim() || lockState.displayName;
 
   const batch = writeBatch(db);
   if (!existing.exists()) {
     batch.set(membershipRef, {
       uid,
       role: "member",
-      displayName: displayName.trim(),
+      displayName: trimmedName,
       linkedMemberId: invite.memberId || null,
       joinSource: "phone_invite",
       inviteCodeUsed: null,
@@ -463,6 +946,21 @@ export async function joinMessByPhoneInvite(
     { activeMessId: invite.messId, updatedAt: serverTimestamp() },
     { merge: true },
   );
+
+  batch.set(doc(db, "messes", invite.messId, "privateMemberContacts", uid), {
+    uid,
+    contactKeys: contactKeys.map((k) => k.contactKey),
+    updatedAt: serverTimestamp(),
+  });
+  for (const item of contactKeys) {
+    batch.set(doc(db, "contactDirectory", item.contactKey), {
+      uid,
+      displayName: trimmedName,
+      contactType: item.contactType,
+      activeMessId: invite.messId,
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   await batch.commit();
 }
@@ -999,11 +1497,34 @@ export async function addRosterMember(
     displayName: string;
     emailInvite?: string;
     phoneInvite?: string;
+    registeredUid?: string;
     existingMembers: RosterMember[];
     actorUid: string;
     actorName: string;
   },
 ): Promise<string> {
+  if (params.registeredUid) {
+    const userSnap = await getDoc(doc(db, "users", params.registeredUid));
+    if (!userSnap.exists()) {
+      throw new Error("Registered account no longer exists.");
+    }
+    const userData = userSnap.data();
+    const lockCheck = canAddRegisteredUserToMess(
+      {
+        uid: params.registeredUid,
+        displayName: String(userData.displayName ?? params.displayName),
+        activeMessId:
+          typeof userData.activeMessId === "string"
+            ? userData.activeMessId
+            : null,
+      },
+      params.messId,
+    );
+    if (!lockCheck.ok) {
+      throw new Error(lockCheck.reason);
+    }
+  }
+
   const usedIds = new Set(params.existingMembers.map((m) => m.id));
   const baseId = slugifyMemberId(params.displayName);
   let memberId = baseId;
@@ -1042,7 +1563,7 @@ export async function addRosterMember(
   );
 
   const normalizedEmail = params.emailInvite?.trim().toLowerCase();
-  if (normalizedEmail) {
+  if (!params.registeredUid && normalizedEmail) {
     batch.set(
       doc(db, "messes", params.messId, "emailInvites", normalizedEmail),
       {
@@ -1058,7 +1579,7 @@ export async function addRosterMember(
   const normalizedPhone = params.phoneInvite?.trim()
     ? normalizePhoneNumber(params.phoneInvite)
     : null;
-  if (normalizedPhone) {
+  if (!params.registeredUid && normalizedPhone) {
     batch.set(
       doc(db, "messes", params.messId, "phoneInvites", normalizedPhone),
       {
@@ -1071,8 +1592,9 @@ export async function addRosterMember(
     );
   }
 
-  const inviteSuffix =
-    normalizedEmail && normalizedPhone
+  const inviteSuffix = params.registeredUid
+    ? " (linked registered account)"
+    : normalizedEmail && normalizedPhone
       ? " (with email & phone invite)"
       : normalizedEmail
         ? " (with email invite)"
@@ -1089,12 +1611,364 @@ export async function addRosterMember(
     summary: `Added member ${params.displayName.trim()}${inviteSuffix}`,
     actorUid: params.actorUid,
     actorName: params.actorName,
-    metadata: { memberId },
+    metadata: { memberId, registeredUid: params.registeredUid ?? null },
     createdAt: serverTimestamp(),
   });
 
   await batch.commit();
+
+  if (params.registeredUid) {
+    await attachRegisteredUserToMessMember(db, {
+      messId: params.messId,
+      messName: params.messName,
+      targetUid: params.registeredUid,
+      memberId,
+      fallbackDisplayName: params.displayName,
+      joinSource: "manager_added",
+    });
+  }
+
   return memberId;
+}
+
+export async function removeRosterMember(
+  db: Firestore,
+  params: {
+    messId: string;
+    monthKey: string;
+    memberId: string;
+    displayName: string;
+    actorUid: string;
+    actorName: string;
+  },
+): Promise<{ unlinkedUid: string | null }> {
+  const messRef = doc(db, "messes", params.messId);
+  const monthRef = doc(db, "messes", params.messId, "months", params.monthKey);
+  const [messSnap, membershipsSnap, emailInvitesSnap, phoneInvitesSnap, monthSnap] =
+    await Promise.all([
+      getDoc(messRef),
+      getDocs(collection(db, "messes", params.messId, "memberships")),
+      getDocs(
+        query(
+          collection(db, "messes", params.messId, "emailInvites"),
+          where("memberId", "==", params.memberId),
+        ),
+      ),
+      getDocs(
+        query(
+          collection(db, "messes", params.messId, "phoneInvites"),
+          where("memberId", "==", params.memberId),
+        ),
+      ),
+      getDoc(monthRef),
+    ]);
+
+  if (!messSnap.exists()) {
+    throw new Error("Mess workspace was not found.");
+  }
+
+  const managerUid = String(messSnap.data().managerUid ?? "");
+  if (managerUid !== params.actorUid) {
+    throw new Error("Only the active Meal Manager can remove a member.");
+  }
+
+  const memberships: MessMembership[] = membershipsSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      uid: String(data.uid ?? d.id),
+      role: data.role === "manager" ? "manager" : "member",
+      displayName: String(data.displayName ?? "Member"),
+      linkedMemberId:
+        typeof data.linkedMemberId === "string" ? data.linkedMemberId : null,
+      joinSource: String(data.joinSource ?? "invite_code") as MessMembership["joinSource"],
+      inviteCodeUsed:
+        typeof data.inviteCodeUsed === "string" ? data.inviteCodeUsed : null,
+      joinedAt: timestampToMillis(data.joinedAt),
+    };
+  });
+
+  const removalCheck = canRemoveMessMember({
+    mess: { managerUid },
+    targetMemberId: params.memberId,
+    memberships,
+  });
+  if (!removalCheck.ok) {
+    throw new Error(removalCheck.reason);
+  }
+
+  const linked = removalCheck.linkedMembership;
+  let privateSnapExists = false;
+  const existingContactRefs: Array<ReturnType<typeof doc>> = [];
+  let clearUserActiveMess = false;
+
+  if (linked) {
+    const [privSnap, linkedUserSnap] = await Promise.all([
+      getDoc(
+        doc(db, "messes", params.messId, "privateMemberContacts", linked.uid),
+      ),
+      getDoc(doc(db, "users", linked.uid)),
+    ]);
+
+    privateSnapExists = privSnap.exists();
+    clearUserActiveMess =
+      linkedUserSnap.exists() &&
+      linkedUserSnap.data().activeMessId === params.messId;
+
+    const candidateKeys = new Set<string>();
+    if (privSnap.exists() && Array.isArray(privSnap.data().contactKeys)) {
+      for (const k of privSnap.data().contactKeys) {
+        if (typeof k === "string" && k.trim()) {
+          candidateKeys.add(k.trim());
+        }
+      }
+    }
+    if (linkedUserSnap.exists()) {
+      const uData = linkedUserSnap.data();
+      for (const k of buildUserContactKeys({
+        email: typeof uData.email === "string" ? uData.email : null,
+        phoneNumber:
+          typeof uData.phoneNumber === "string" ? uData.phoneNumber : null,
+      })) {
+        candidateKeys.add(k.contactKey);
+      }
+    }
+
+    if (candidateKeys.size > 0) {
+      const contactSnaps = await Promise.all(
+        Array.from(candidateKeys).map((k) =>
+          getDoc(doc(db, "contactDirectory", k)),
+        ),
+      );
+      for (const snap of contactSnaps) {
+        if (snap.exists() && snap.data().uid === linked.uid) {
+          existingContactRefs.push(snap.ref);
+        }
+      }
+    }
+  }
+
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "messes", params.messId, "members", params.memberId));
+  batch.delete(
+    doc(
+      db,
+      "messes",
+      params.messId,
+      "months",
+      params.monthKey,
+      "meals",
+      params.memberId,
+    ),
+  );
+
+  for (const invDoc of emailInvitesSnap.docs) {
+    batch.delete(invDoc.ref);
+  }
+  for (const invDoc of phoneInvitesSnap.docs) {
+    batch.delete(invDoc.ref);
+  }
+
+  if (monthSnap.exists()) {
+    const existingUtility = monthSnap.data().utilityConfig as
+      | UtilityConfig
+      | undefined;
+    if (existingUtility) {
+      const nextCustomShares = { ...(existingUtility.customShares ?? {}) };
+      delete nextCustomShares[params.memberId];
+      batch.update(monthRef, {
+        utilityConfig: {
+          ...existingUtility,
+          activeMemberIds: (existingUtility.activeMemberIds ?? []).filter(
+            (id) => id !== params.memberId,
+          ),
+          customShares: nextCustomShares,
+        },
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  if (linked) {
+    batch.delete(
+      doc(db, "messes", params.messId, "memberships", linked.uid),
+    );
+    batch.delete(doc(db, "users", linked.uid, "messRefs", params.messId));
+    if (clearUserActiveMess) {
+      batch.update(doc(db, "users", linked.uid), {
+        activeMessId: null,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (privateSnapExists) {
+      batch.delete(
+        doc(db, "messes", params.messId, "privateMemberContacts", linked.uid),
+      );
+    }
+    for (const cRef of existingContactRefs) {
+      batch.update(cRef, {
+        activeMessId: null,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  const logRef = doc(
+    collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
+  );
+  batch.set(logRef, {
+    monthKey: params.monthKey,
+    action: "member_removed" satisfies AuditActionType,
+    summary: `Removed member ${params.displayName.trim()}${linked ? " and released linked account" : ""}`,
+    actorUid: params.actorUid,
+    actorName: params.actorName,
+    metadata: {
+      memberId: params.memberId,
+      unlinkedUid: linked?.uid ?? null,
+    },
+    createdAt: serverTimestamp(),
+  });
+
+  await batch.commit();
+  return { unlinkedUid: linked?.uid ?? null };
+}
+
+export async function leaveCurrentMess(
+  db: Firestore,
+  params: {
+    messId: string;
+    monthKey: string;
+    uid: string;
+    displayName: string;
+    email?: string | null;
+    phoneNumber?: string | null;
+  },
+): Promise<void> {
+  const messRef = doc(db, "messes", params.messId);
+  const membershipRef = doc(
+    db,
+    "messes",
+    params.messId,
+    "memberships",
+    params.uid,
+  );
+  const userRef = doc(db, "users", params.uid);
+  const privRef = doc(
+    db,
+    "messes",
+    params.messId,
+    "privateMemberContacts",
+    params.uid,
+  );
+  const monthRef = doc(db, "messes", params.messId, "months", params.monthKey);
+
+  const [messSnap, membershipSnap, userSnap, privSnap, monthSnap] =
+    await Promise.all([
+      getDoc(messRef),
+      getDoc(membershipRef),
+      getDoc(userRef),
+      getDoc(privRef),
+      getDoc(monthRef),
+    ]);
+
+  if (messSnap.exists()) {
+    const leaveCheck = canLeaveMess({
+      mess: { managerUid: String(messSnap.data().managerUid ?? "") },
+      actorUid: params.uid,
+    });
+    if (!leaveCheck.ok) {
+      throw new Error(leaveCheck.reason);
+    }
+  }
+
+  const userData = userSnap.exists() ? userSnap.data() : null;
+  const resolvedEmail =
+    params.email?.trim().toLowerCase() ??
+    (typeof userData?.email === "string"
+      ? userData.email.trim().toLowerCase()
+      : null);
+  const resolvedPhone =
+    (params.phoneNumber ? normalizePhoneNumber(params.phoneNumber) : null) ??
+    (typeof userData?.phoneNumber === "string" ? userData.phoneNumber : null);
+
+  const candidateKeys = new Set<string>(
+    buildUserContactKeys({
+      email: resolvedEmail,
+      phoneNumber: resolvedPhone,
+    }).map((k) => k.contactKey),
+  );
+  if (privSnap.exists() && Array.isArray(privSnap.data().contactKeys)) {
+    for (const k of privSnap.data().contactKeys) {
+      if (typeof k === "string" && k.trim()) {
+        candidateKeys.add(k.trim());
+      }
+    }
+  }
+
+  const [contactSnaps, emailInvSnap, phoneInvSnap] = await Promise.all([
+    Promise.all(
+      Array.from(candidateKeys).map((k) =>
+        getDoc(doc(db, "contactDirectory", k)),
+      ),
+    ),
+    resolvedEmail
+      ? getDoc(doc(db, "messes", params.messId, "emailInvites", resolvedEmail))
+      : Promise.resolve(null),
+    resolvedPhone
+      ? getDoc(doc(db, "messes", params.messId, "phoneInvites", resolvedPhone))
+      : Promise.resolve(null),
+  ]);
+
+  const batch = writeBatch(db);
+  if (membershipSnap.exists()) {
+    batch.delete(membershipRef);
+  }
+  batch.delete(doc(db, "users", params.uid, "messRefs", params.messId));
+  if (privSnap.exists()) {
+    batch.delete(privRef);
+  }
+  if (emailInvSnap?.exists()) {
+    batch.delete(emailInvSnap.ref);
+  }
+  if (phoneInvSnap?.exists()) {
+    batch.delete(phoneInvSnap.ref);
+  }
+  if (userSnap.exists()) {
+    batch.update(userRef, {
+      activeMessId: null,
+      updatedAt: serverTimestamp(),
+    });
+  }
+  for (const snap of contactSnaps) {
+    if (snap.exists() && snap.data().uid === params.uid) {
+      batch.update(snap.ref, {
+        activeMessId: null,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  if (messSnap.exists() && monthSnap.exists()) {
+    const cleanName = params.displayName.trim() || "Member";
+    const logRef = doc(
+      collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
+    );
+    batch.set(logRef, {
+      monthKey: params.monthKey,
+      action: "member_left" satisfies AuditActionType,
+      summary: `${cleanName} left the Mess`,
+      actorUid: params.uid,
+      actorName: cleanName,
+      metadata: {
+        uid: params.uid,
+        linkedMemberId: membershipSnap.exists()
+          ? (membershipSnap.data().linkedMemberId ?? null)
+          : null,
+      },
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  await batch.commit();
 }
 
 export async function updateMemberStatus(
@@ -1723,9 +2597,11 @@ export async function acceptManagerTransfer(
       params.transferId,
     );
 
-    const [messSnap, transferSnap] = await Promise.all([
+    const actorUserRef = doc(db, "users", params.actor.uid);
+    const [messSnap, transferSnap, actorUserSnap] = await Promise.all([
       tx.get(messRef),
       tx.get(transferRef),
+      tx.get(actorUserRef),
     ]);
 
     if (!messSnap.exists()) {
@@ -1733,6 +2609,17 @@ export async function acceptManagerTransfer(
     }
     if (!transferSnap.exists()) {
       throw new Error("Manager promotion invite not found.");
+    }
+
+    const actorActiveMessId =
+      actorUserSnap.exists() &&
+      typeof actorUserSnap.data().activeMessId === "string"
+        ? actorUserSnap.data().activeMessId
+        : null;
+    if (actorActiveMessId && actorActiveMessId !== params.messId) {
+      throw new Error(
+        "You are already active in another Mess and cannot accept Manager promotion here until you leave your current Mess.",
+      );
     }
 
     const messData = messSnap.data();

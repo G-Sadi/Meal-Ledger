@@ -19,6 +19,10 @@ import {
 } from "firebase/firestore";
 import { useToast } from "@/components/ui/toast";
 import { useAuth } from "@/hooks/use-auth";
+import {
+  parseContactLookupInput,
+  type ParsedContactLookup,
+} from "@/lib/contact-directory";
 import type { ParsedMessCsv } from "@/lib/csv-parser";
 import { createInitialDemoState, type DemoStoreState } from "@/lib/demo-seed";
 import { getFirebaseClients } from "@/lib/firebase";
@@ -38,8 +42,11 @@ import {
   importCsvIntoMonth as fsImportCsvIntoMonth,
   initiateManagerTransfer as fsInitiateManagerTransfer,
   joinMessByInviteCode as fsJoinMessByInviteCode,
+  leaveCurrentMess as fsLeaveCurrentMess,
   linkSelfMemberRow as fsLinkSelfMemberRow,
+  lookupContactInDirectory as fsLookupContactInDirectory,
   mapManagerTransferDoc,
+  removeRosterMember as fsRemoveRosterMember,
   setActiveMessOnProfile,
   syncUserMessRefRole as fsSyncUserMessRefRole,
   timestampToMillis,
@@ -50,6 +57,12 @@ import {
   updateMessSettings as fsUpdateMessSettings,
   updateUtilityConfig as fsUpdateUtilityConfig,
 } from "@/lib/firestore-service";
+import {
+  assertUserNotInMess,
+  canAddRegisteredUserToMess,
+  canLeaveMess,
+  canRemoveMessMember,
+} from "@/lib/mess-lock";
 import {
   applyManagerHandoverTransition,
   canInitiateManagerTransfer,
@@ -77,10 +90,12 @@ import type {
   BazarEntry,
   BazarEntryKind,
   ComputedMonthLedger,
+  ContactDirectoryEntry,
   CurrencySymbol,
   DepositEntry,
   DepositEntryKind,
   EmailInvite,
+  InitialRoommateInput,
   ManagerTransfer,
   MealDaysMap,
   MealType,
@@ -122,11 +137,16 @@ interface MessWorkspaceContextValue {
 
   // Actions
   switchActiveMess: (messId: string) => Promise<void>;
+  lookupContact: (rawContact: string) => Promise<{
+    parsed: ParsedContactLookup;
+    entry: ContactDirectoryEntry | null;
+  }>;
   createMess: (params: {
     name: string;
     currency: CurrencySymbol;
     initialMemberNames?: string[];
-  }) => Promise<void>;
+    initialRoommates?: InitialRoommateInput[];
+  }) => Promise<{ messId: string; warnings: string[] } | null>;
   joinByInviteCode: (inviteCode: string) => Promise<void>;
   linkSelfMember: (memberId: string) => Promise<void>;
   createMonth: (year: number, month: number) => Promise<void>;
@@ -187,7 +207,10 @@ interface MessWorkspaceContextValue {
     displayName: string;
     emailInvite?: string;
     phoneInvite?: string;
+    registeredUid?: string;
   }) => Promise<void>;
+  removeMember: (member: RosterMember) => Promise<boolean>;
+  leaveMess: () => Promise<boolean>;
   toggleMemberStatus: (member: RosterMember) => Promise<void>;
   sendMemberEmailInvite: (memberId: string, email: string) => Promise<void>;
   sendMemberPhoneInvite: (memberId: string, phoneNumber: string) => Promise<void>;
@@ -288,9 +311,31 @@ export function MessWorkspaceProvider({
     messId: string | null;
     role: UserRole;
   }>({ messId: null, role: "member" });
+  const prevActiveMessRef = useRef<string | null>(null);
+  const userInitiatedLeaveRef = useRef(false);
 
-  // Determine current effective activeMessId in live mode
-  const resolvedMessId = activeMessId ?? messRefs[0]?.messId ?? null;
+  // Strict One-Mess-Per-User: workspace resolves strictly from users/{uid}.activeMessId
+  const resolvedMessId = activeMessId;
+
+  useEffect(() => {
+    if (isDemoMode || !user) {
+      prevActiveMessRef.current = null;
+      return;
+    }
+    if (prevActiveMessRef.current && activeMessId === null) {
+      if (userInitiatedLeaveRef.current) {
+        userInitiatedLeaveRef.current = false;
+      } else {
+        pushToast({
+          variant: "info",
+          title: "Removed from Mess",
+          description:
+            "Your account was released from that Mess. You can now create or join another Mess.",
+        });
+      }
+    }
+    prevActiveMessRef.current = activeMessId;
+  }, [activeMessId, isDemoMode, pushToast, user]);
 
   const hasLiveMessScope = !isDemoMode && Boolean(user) && Boolean(resolvedMessId);
 
@@ -711,11 +756,7 @@ export function MessWorkspaceProvider({
 
   const myMembership = useMemo(() => {
     if (isDemoMode) {
-      return (
-        memberships.find((m) => m.uid === demoActorUid) ??
-        memberships[0] ??
-        null
-      );
+      return memberships.find((m) => m.uid === demoActorUid) ?? null;
     }
     if (!user) return null;
     return memberships.find((m) => m.uid === user.uid) ?? null;
@@ -952,33 +993,119 @@ export function MessWorkspaceProvider({
     [isDemoMode, user],
   );
 
+  const lookupContact = useCallback(
+    async (rawContact: string) => {
+      if (isDemoMode) {
+        const parsed = parseContactLookupInput(rawContact);
+        if (!parsed) {
+          throw new Error(
+            "Enter a valid email address or phone number (e.g. name@example.com or 01712345678).",
+          );
+        }
+        const entry =
+          demoState.demoContacts.find(
+            (c) => c.contactKey === parsed.contactKey,
+          ) ?? null;
+        return { parsed, entry };
+      }
+      const clients = getFirebaseClients();
+      if (!clients) {
+        throw new Error("Firebase is not initialized.");
+      }
+      return fsLookupContactInDirectory(clients.db, rawContact);
+    },
+    [demoState.demoContacts, isDemoMode],
+  );
+
   const createMess = useCallback(
     async (params: {
       name: string;
       currency: CurrencySymbol;
       initialMemberNames?: string[];
+      initialRoommates?: InitialRoommateInput[];
     }) => {
-      if (isDemoMode || !user) return;
+      if (isDemoMode) {
+        const check = assertUserNotInMess({
+          activeMessId: demoState.mess.id,
+          activeMessName: demoState.mess.name,
+          actionLabel: "create another Mess",
+        });
+        if (!check.ok) {
+          throw new Error(check.reason);
+        }
+        return null;
+      }
+      if (!user) return null;
+      const activeName =
+        messRefs.find((r) => r.messId === activeMessId)?.messName ??
+        mess?.name ??
+        null;
+      const lockCheck = assertUserNotInMess({
+        activeMessId,
+        activeMessName: activeName,
+        actionLabel: "create a new Mess",
+      });
+      if (!lockCheck.ok) {
+        throw new Error(lockCheck.reason);
+      }
       const clients = getFirebaseClients();
-      if (!clients) return;
-      await fsCreateMessWorkspace(clients.db, {
+      if (!clients) return null;
+      const result = await fsCreateMessWorkspace(clients.db, {
         uid: user.uid,
         managerName:
           user.displayName || user.email?.split("@")[0] || "Mess Manager",
+        managerEmail: user.email,
+        managerPhone: user.phoneNumber,
         ...params,
       });
       pushToast({
-        variant: "success",
+        variant: result.warnings.length > 0 ? "info" : "success",
         title: "Mess workspace created",
-        description: `${params.name} is ready for meal tracking.`,
+        description:
+          result.warnings.length > 0
+            ? `${params.name} is live, though some links reported: ${result.warnings.join(" • ")}`
+            : `${params.name} is ready for meal tracking.`,
       });
+      return result;
     },
-    [isDemoMode, pushToast, user],
+    [
+      activeMessId,
+      demoState.mess.id,
+      demoState.mess.name,
+      isDemoMode,
+      mess?.name,
+      messRefs,
+      pushToast,
+      user,
+    ],
   );
 
   const joinByInviteCode = useCallback(
     async (inviteCode: string) => {
-      if (isDemoMode || !user) return;
+      if (isDemoMode) {
+        const check = assertUserNotInMess({
+          activeMessId: demoState.mess.id,
+          activeMessName: demoState.mess.name,
+          actionLabel: "join another Mess",
+        });
+        if (!check.ok) {
+          throw new Error(check.reason);
+        }
+        return;
+      }
+      if (!user) return;
+      const activeName =
+        messRefs.find((r) => r.messId === activeMessId)?.messName ??
+        mess?.name ??
+        null;
+      const lockCheck = assertUserNotInMess({
+        activeMessId,
+        activeMessName: activeName,
+        actionLabel: "join another Mess",
+      });
+      if (!lockCheck.ok) {
+        throw new Error(lockCheck.reason);
+      }
       const clients = getFirebaseClients();
       if (!clients) return;
       const res = await fsJoinMessByInviteCode(clients.db, {
@@ -993,7 +1120,16 @@ export function MessWorkspaceProvider({
         description: "You have real-time read-only access to the mess ledger.",
       });
     },
-    [isDemoMode, pushToast, user],
+    [
+      activeMessId,
+      demoState.mess.id,
+      demoState.mess.name,
+      isDemoMode,
+      mess?.name,
+      messRefs,
+      pushToast,
+      user,
+    ],
   );
 
   const linkSelfMember = useCallback(
@@ -1944,9 +2080,21 @@ export function MessWorkspaceProvider({
       displayName: string;
       emailInvite?: string;
       phoneInvite?: string;
+      registeredUid?: string;
     }) => {
       if (!assertManagerWrite() || !activeMonth || !mess) return;
       if (isDemoMode) {
+        if (params.registeredUid) {
+          const contactMatch = demoState.demoContacts.find(
+            (c) => c.uid === params.registeredUid,
+          );
+          if (contactMatch) {
+            const check = canAddRegisteredUserToMess(contactMatch, mess.id);
+            if (!check.ok) {
+              throw new Error(check.reason);
+            }
+          }
+        }
         const lowerEmail = params.emailInvite?.trim().toLowerCase() || "";
         const normPhone = params.phoneInvite?.trim()
           ? normalizePhoneNumber(params.phoneInvite)
@@ -1976,35 +2124,64 @@ export function MessWorkspaceProvider({
           }
           const currentMeals = prev.mealsByMonth[activeMonth.monthKey] ?? {};
 
-          const nextEmailInvites = lowerEmail
-            ? [
-                ...prev.emailInvites.filter((i) => i.email !== lowerEmail),
-                {
-                  email: lowerEmail,
-                  memberId,
-                  messId: prev.mess.id,
-                  messName: prev.mess.name,
-                  createdAt: Date.now(),
-                },
-              ]
-            : prev.emailInvites;
+          const nextEmailInvites =
+            !params.registeredUid && lowerEmail
+              ? [
+                  ...prev.emailInvites.filter((i) => i.email !== lowerEmail),
+                  {
+                    email: lowerEmail,
+                    memberId,
+                    messId: prev.mess.id,
+                    messName: prev.mess.name,
+                    createdAt: Date.now(),
+                  },
+                ]
+              : prev.emailInvites;
 
-          const nextPhoneInvites = normPhone
-            ? [
-                ...prev.phoneInvites.filter((i) => i.phoneNumber !== normPhone),
-                {
-                  phoneNumber: normPhone,
-                  memberId,
-                  messId: prev.mess.id,
-                  messName: prev.mess.name,
-                  createdAt: Date.now(),
-                },
-              ]
-            : prev.phoneInvites;
+          const nextPhoneInvites =
+            !params.registeredUid && normPhone
+              ? [
+                  ...prev.phoneInvites.filter((i) => i.phoneNumber !== normPhone),
+                  {
+                    phoneNumber: normPhone,
+                    memberId,
+                    messId: prev.mess.id,
+                    messName: prev.mess.name,
+                    createdAt: Date.now(),
+                  },
+                ]
+              : prev.phoneInvites;
+
+          const nextMemberships =
+            params.registeredUid &&
+            !prev.memberships.some((m) => m.uid === params.registeredUid)
+              ? [
+                  ...prev.memberships,
+                  {
+                    uid: params.registeredUid,
+                    role: "member" as const,
+                    displayName: params.displayName.trim(),
+                    linkedMemberId: memberId,
+                    joinSource: "manager_added" as const,
+                    inviteCodeUsed: null,
+                    joinedAt: Date.now(),
+                  },
+                ]
+              : prev.memberships;
+
+          const nextDemoContacts = params.registeredUid
+            ? prev.demoContacts.map((c) =>
+                c.uid === params.registeredUid
+                  ? { ...c, activeMessId: prev.mess.id, updatedAt: Date.now() }
+                  : c,
+              )
+            : prev.demoContacts;
 
           return {
             ...prev,
             members: [...prev.members, newMember],
+            memberships: nextMemberships,
+            demoContacts: nextDemoContacts,
             emailInvites: nextEmailInvites,
             phoneInvites: nextPhoneInvites,
             mealsByMonth: {
@@ -2018,13 +2195,16 @@ export function MessWorkspaceProvider({
               prev,
               activeMonth.monthKey,
               "member_added",
-              `Added member ${params.displayName.trim()}`,
+              `Added member ${params.displayName.trim()}${params.registeredUid ? " (linked registered account)" : ""}`,
             ),
           };
         });
         pushToast({
           variant: "success",
           title: `Added ${params.displayName.trim()}`,
+          description: params.registeredUid
+            ? "Registered account attached directly (Demo)."
+            : undefined,
         });
         return;
       }
@@ -2041,6 +2221,7 @@ export function MessWorkspaceProvider({
         displayName: params.displayName,
         emailInvite: params.emailInvite,
         phoneInvite: params.phoneInvite,
+        registeredUid: params.registeredUid,
         existingMembers: members,
         actorUid: user.uid,
         actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
@@ -2048,12 +2229,16 @@ export function MessWorkspaceProvider({
       pushToast({
         variant: "success",
         title: `Added ${params.displayName.trim()}`,
+        description: params.registeredUid
+          ? "Registered account linked immediately."
+          : undefined,
       });
     },
     [
       activeMonth,
       appendDemoLog,
       assertManagerWrite,
+      demoState.demoContacts,
       isDemoMode,
       members,
       mess,
@@ -2062,6 +2247,222 @@ export function MessWorkspaceProvider({
       user,
     ],
   );
+
+  const removeMember = useCallback(
+    async (member: RosterMember): Promise<boolean> => {
+      if (!assertManagerWrite() || !activeMonth || !mess) return false;
+
+      const check = canRemoveMessMember({
+        mess,
+        targetMemberId: member.id,
+        memberships,
+      });
+      if (!check.ok) {
+        pushToast({
+          variant: "error",
+          title: "Cannot remove active Manager",
+          description: check.reason,
+        });
+        return false;
+      }
+
+      if (isDemoMode) {
+        const linked = check.linkedMembership;
+        setDemoState((prev) => {
+          const prevMeals = {
+            ...(prev.mealsByMonth[activeMonth.monthKey] ?? {}),
+          };
+          delete prevMeals[member.id];
+
+          const nextMonths = prev.months.map((mo) => {
+            if (mo.monthKey !== activeMonth.monthKey) return mo;
+            const nextCustomShares = { ...mo.utilityConfig.customShares };
+            delete nextCustomShares[member.id];
+            return {
+              ...mo,
+              utilityConfig: {
+                ...mo.utilityConfig,
+                activeMemberIds: mo.utilityConfig.activeMemberIds.filter(
+                  (id) => id !== member.id,
+                ),
+                customShares: nextCustomShares,
+              },
+            };
+          });
+
+          return {
+            ...prev,
+            members: prev.members.filter((m) => m.id !== member.id),
+            memberships: linked
+              ? prev.memberships.filter((m) => m.uid !== linked.uid)
+              : prev.memberships,
+            demoContacts: linked
+              ? prev.demoContacts.map((c) =>
+                  c.uid === linked.uid
+                    ? { ...c, activeMessId: null, updatedAt: Date.now() }
+                    : c,
+                )
+              : prev.demoContacts,
+            emailInvites: prev.emailInvites.filter(
+              (i) => i.memberId !== member.id,
+            ),
+            phoneInvites: prev.phoneInvites.filter(
+              (i) => i.memberId !== member.id,
+            ),
+            months: nextMonths,
+            mealsByMonth: {
+              ...prev.mealsByMonth,
+              [activeMonth.monthKey]: prevMeals,
+            },
+            logsByMonth: appendDemoLog(
+              prev,
+              activeMonth.monthKey,
+              "member_removed",
+              `Removed member ${member.displayName}${linked ? " and released linked account" : ""}`,
+            ),
+          };
+        });
+        pushToast({
+          variant: "info",
+          title: `Removed ${member.displayName} (Demo)`,
+          description: check.linkedMembership
+            ? "Linked account is now unlocked to create or join another Mess."
+            : undefined,
+        });
+        return true;
+      }
+
+      if (!user) return false;
+      const clients = getFirebaseClients();
+      if (!clients) return false;
+      try {
+        const res = await fsRemoveRosterMember(clients.db, {
+          messId: mess.id,
+          monthKey: activeMonth.monthKey,
+          memberId: member.id,
+          displayName: member.displayName,
+          actorUid: user.uid,
+          actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
+        });
+        pushToast({
+          variant: "info",
+          title: `Removed ${member.displayName}`,
+          description: res.unlinkedUid
+            ? "Their account is now free to create or join another Mess."
+            : "Roster slot cleared for the current month.",
+        });
+        return true;
+      } catch (err) {
+        pushToast({
+          variant: "error",
+          title: "Could not remove member",
+          description:
+            err instanceof Error ? err.message : "Permission denied or failed.",
+        });
+        return false;
+      }
+    },
+    [
+      activeMonth,
+      appendDemoLog,
+      assertManagerWrite,
+      isDemoMode,
+      memberships,
+      mess,
+      myMembership,
+      pushToast,
+      user,
+    ],
+  );
+
+  const leaveMess = useCallback(async (): Promise<boolean> => {
+    if (!mess) return false;
+    const actorUid = isDemoMode ? demoActorUid : user?.uid ?? "";
+    if (!actorUid) return false;
+
+    const leaveCheck = canLeaveMess({ mess, actorUid });
+    if (!leaveCheck.ok) {
+      pushToast({
+        variant: "error",
+        title: "Manager handover required",
+        description: leaveCheck.reason,
+      });
+      return false;
+    }
+
+    if (isDemoMode) {
+      const cleanName = myMembership?.displayName ?? "Rafiq";
+      setDemoState((prev) => ({
+        ...prev,
+        memberships: prev.memberships.filter((m) => m.uid !== actorUid),
+        demoContacts: prev.demoContacts.map((c) =>
+          c.uid === actorUid
+            ? { ...c, activeMessId: null, updatedAt: Date.now() }
+            : c,
+        ),
+        logsByMonth: activeMonth
+          ? appendDemoLog(
+              prev,
+              activeMonth.monthKey,
+              "member_left",
+              `${cleanName} left the Mess`,
+              { uid: actorUid, name: cleanName },
+            )
+          : prev.logsByMonth,
+      }));
+      pushToast({
+        variant: "info",
+        title: `Left ${mess.name} (Demo)`,
+        description:
+          "Use 'Reset Demo Data' or switch back to Manager (Sadi) to restore Rafiq.",
+      });
+      return true;
+    }
+
+    if (!user) return false;
+    const clients = getFirebaseClients();
+    if (!clients) return false;
+
+    userInitiatedLeaveRef.current = true;
+    try {
+      await fsLeaveCurrentMess(clients.db, {
+        messId: mess.id,
+        monthKey: activeMonth?.monthKey ?? "",
+        uid: user.uid,
+        displayName:
+          myMembership?.displayName ??
+          user.displayName ??
+          user.email?.split("@")[0] ??
+          "Member",
+        email: user.email,
+        phoneNumber: user.phoneNumber,
+      });
+      pushToast({
+        variant: "info",
+        title: `Left ${mess.name}`,
+        description: "You can now create a new Mess or join another group.",
+      });
+      return true;
+    } catch (err) {
+      userInitiatedLeaveRef.current = false;
+      pushToast({
+        variant: "error",
+        title: "Could not leave Mess",
+        description:
+          err instanceof Error ? err.message : "Permission denied or failed.",
+      });
+      return false;
+    }
+  }, [
+    activeMonth,
+    appendDemoLog,
+    demoActorUid,
+    isDemoMode,
+    mess,
+    myMembership,
+    pushToast,
+    user,
+  ]);
 
   const toggleMemberStatus = useCallback(
     async (member: RosterMember) => {
@@ -2463,6 +2864,15 @@ export function MessWorkspaceProvider({
       }
 
       if (!user) return false;
+      if (activeMessId && activeMessId !== transfer.messId) {
+        pushToast({
+          variant: "error",
+          title: "One-Mess-Per-User Limit",
+          description:
+            "You are already active in another Mess. Leave your current Mess before accepting Manager promotion here.",
+        });
+        return false;
+      }
       const clients = getFirebaseClients();
       if (!clients) return false;
 
@@ -2507,6 +2917,7 @@ export function MessWorkspaceProvider({
       }
     },
     [
+      activeMessId,
       activeMonth,
       appendDemoLog,
       authPortal,
@@ -2814,6 +3225,7 @@ export function MessWorkspaceProvider({
         ledger,
         linkedMember,
         switchActiveMess,
+        lookupContact,
         createMess,
         joinByInviteCode,
         linkSelfMember,
@@ -2827,6 +3239,8 @@ export function MessWorkspaceProvider({
         removeDeposit,
         saveUtilityConfig,
         addMember,
+        removeMember,
+        leaveMess,
         toggleMemberStatus,
         sendMemberEmailInvite,
         sendMemberPhoneInvite,
