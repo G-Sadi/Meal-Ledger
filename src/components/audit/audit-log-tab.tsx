@@ -28,7 +28,8 @@ function matchesFilter(action: AuditActionType, filter: LogFilter): boolean {
     action === "member_updated" ||
     action === "csv_imported" ||
     action === "month_created" ||
-    action === "settings_updated"
+    action === "settings_updated" ||
+    action.startsWith("manager_")
   );
 }
 

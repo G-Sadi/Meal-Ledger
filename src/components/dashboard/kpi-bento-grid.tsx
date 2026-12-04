@@ -3,11 +3,15 @@
 import React from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import {
+  ArrowUpRight,
   Calculator,
   HelpCircle,
+  Minus,
+  Plus,
   ShoppingBasket,
   Utensils,
   Wallet,
+  WalletCards,
 } from "lucide-react";
 import { Card, InfoTooltip } from "@/components/ui/primitives";
 import { formatCurrency, formatSignedCurrency } from "@/lib/meal-math";
@@ -18,13 +22,23 @@ export function KpiBentoGrid({
   ledger,
   currency,
   bazarCount,
+  depositCount,
   onAddBazarClick,
+  onDeductBazarClick,
+  onManageBazarEntries,
+  onAddDepositClick,
+  onDeductDepositClick,
   canEdit,
 }: {
   ledger: ComputedMonthLedger;
   currency: CurrencySymbol;
   bazarCount: number;
+  depositCount: number;
   onAddBazarClick?: () => void;
+  onDeductBazarClick?: () => void;
+  onManageBazarEntries?: () => void;
+  onAddDepositClick?: () => void;
+  onDeductDepositClick?: () => void;
   canEdit: boolean;
 }) {
   const prefersReducedMotion = useReducedMotion();
@@ -49,7 +63,7 @@ export function KpiBentoGrid({
   return (
     <section
       aria-label="Key monthly financial indicators"
-      className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
+      className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5"
     >
       {/* 1. Live Meal Rate */}
       <motion.div {...animProps(0)}>
@@ -96,7 +110,7 @@ export function KpiBentoGrid({
 
           <div className="mt-3">
             <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50 sm:text-3xl">
+              <span className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50 sm:text-[26px]">
                 {formatCurrency(ledger.mealRate, currency)}
               </span>
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -121,8 +135,62 @@ export function KpiBentoGrid({
         </Card>
       </motion.div>
 
-      {/* 2. Total Bazar Cost */}
+      {/* 2. Total Collected (Deposits) */}
       <motion.div {...animProps(1)}>
+        <Card className="flex h-full flex-col justify-between p-4 sm:p-5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                <WalletCards className="h-4 w-4" />
+              </span>
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Total Collected
+              </span>
+            </div>
+            {canEdit && (onAddDepositClick || onDeductDepositClick) ? (
+              <div className="flex items-center gap-1">
+                {onAddDepositClick ? (
+                  <button
+                    type="button"
+                    onClick={onAddDepositClick}
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/60 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add
+                  </button>
+                ) : null}
+                {onDeductDepositClick ? (
+                  <button
+                    type="button"
+                    onClick={onDeductDepositClick}
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-rose-200 bg-rose-50/70 px-2 py-0.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/60 cursor-pointer"
+                  >
+                    <Minus className="h-3 w-3" />
+                    Deduct
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="mt-3">
+            <div className="text-2xl font-bold tracking-tight tabular-nums text-emerald-700 dark:text-emerald-400 sm:text-[26px]">
+              {formatCurrency(ledger.totalDepositsCollected, currency)}
+            </div>
+            <p className="mt-1.5 flex items-center justify-between gap-2 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+              <span>
+                {depositCount} {depositCount === 1 ? "transaction" : "transactions"}
+              </span>
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Deposits pool
+              </span>
+            </p>
+          </div>
+        </Card>
+      </motion.div>
+
+      {/* 3. Total Bazar Cost */}
+      <motion.div {...animProps(2)}>
         <Card className="flex h-full flex-col justify-between p-4 sm:p-5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -133,38 +201,65 @@ export function KpiBentoGrid({
                 Total Bazar Cost
               </span>
             </div>
-            {canEdit && onAddBazarClick ? (
-              <button
-                type="button"
-                onClick={onAddBazarClick}
-                className="rounded-lg border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                + Add
-              </button>
+            {canEdit && (onAddBazarClick || onDeductBazarClick) ? (
+              <div className="flex items-center gap-1">
+                {onAddBazarClick ? (
+                  <button
+                    type="button"
+                    onClick={onAddBazarClick}
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add
+                  </button>
+                ) : null}
+                {onDeductBazarClick ? (
+                  <button
+                    type="button"
+                    onClick={onDeductBazarClick}
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-rose-200 bg-rose-50/70 px-2 py-0.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/60 cursor-pointer"
+                  >
+                    <Minus className="h-3 w-3" />
+                    Deduct
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
 
           <div className="mt-3">
-            <div className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50 sm:text-3xl">
+            <div className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50 sm:text-[26px]">
               {formatCurrency(ledger.totalBazarCost, currency)}
             </div>
-            <p className="mt-1.5 flex items-center justify-between gap-2 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
               <span>
                 {bazarCount} {bazarCount === 1 ? "entry" : "entries"} • avg{" "}
-                {formatCurrency(avgDailyBazar, currency)}/day
+                {formatCurrency(avgDailyBazar, currency, 0)}/d
               </span>
-              {ledger.totalUtilityCost > 0 ? (
-                <span className="font-medium text-slate-600 dark:text-slate-300">
-                  +{formatCurrency(ledger.totalUtilityCost, currency, 0)} bills
-                </span>
-              ) : null}
-            </p>
+              <div className="flex items-center gap-1.5">
+                {ledger.totalUtilityCost > 0 ? (
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    +{formatCurrency(ledger.totalUtilityCost, currency, 0)} bills
+                  </span>
+                ) : null}
+                {onManageBazarEntries ? (
+                  <button
+                    type="button"
+                    onClick={onManageBazarEntries}
+                    className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                  >
+                    View / Edit Entries
+                    <ArrowUpRight className="h-3 w-3" />
+                  </button>
+                ) : null}
+              </div>
+            </div>
           </div>
         </Card>
       </motion.div>
 
-      {/* 3. Total Meals */}
-      <motion.div {...animProps(2)}>
+      {/* 4. Total Meals */}
+      <motion.div {...animProps(3)}>
         <Card className="flex h-full flex-col justify-between p-4 sm:p-5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -182,7 +277,7 @@ export function KpiBentoGrid({
 
           <div className="mt-3">
             <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50 sm:text-3xl">
+              <span className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50 sm:text-[26px]">
                 {ledger.totalMeals.toLocaleString("en-US")}
               </span>
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -201,9 +296,9 @@ export function KpiBentoGrid({
         </Card>
       </motion.div>
 
-      {/* 4. Mess Cash Remaining */}
-      <motion.div {...animProps(3)}>
-        <Card className="flex h-full flex-col justify-between p-4 sm:p-5">
+      {/* 5. Mess Cash Remaining */}
+      <motion.div {...animProps(4)}>
+        <Card className="flex h-full flex-col justify-between p-4 sm:p-5 sm:col-span-2 lg:col-span-1">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
               <span
@@ -225,11 +320,12 @@ export function KpiBentoGrid({
                 <div className="space-y-1">
                   <p className="font-semibold">Cash Position Breakdown</p>
                   <p className="tabular-nums">
-                    Collected Deposits:{" "}
+                    Total Collected:{" "}
                     {formatCurrency(ledger.totalDepositsCollected, currency)}
                   </p>
                   <p className="tabular-nums">
-                    Bazar Spent: {formatCurrency(ledger.totalBazarCost, currency)}
+                    Total Bazar Cost:{" "}
+                    {formatCurrency(ledger.totalBazarCost, currency)}
                   </p>
                   <p className="tabular-nums">
                     Utility Bills:{" "}
@@ -255,7 +351,7 @@ export function KpiBentoGrid({
           <div className="mt-3">
             <div
               className={cn(
-                "text-2xl font-bold tracking-tight tabular-nums sm:text-3xl",
+                "text-2xl font-bold tracking-tight tabular-nums sm:text-[26px]",
                 cashPositive
                   ? "text-emerald-600 dark:text-emerald-400"
                   : "text-rose-600 dark:text-rose-400",
@@ -264,8 +360,8 @@ export function KpiBentoGrid({
               {formatSignedCurrency(ledger.messCashRemaining, currency)}
             </div>
             <p className="mt-1.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-              Deposits {formatCurrency(ledger.totalDepositsCollected, currency, 0)}{" "}
-              − Bazar {formatCurrency(ledger.totalBazarCost, currency, 0)}
+              {formatCurrency(ledger.totalDepositsCollected, currency, 0)} −{" "}
+              {formatCurrency(ledger.totalBazarCost, currency, 0)} spent
             </p>
           </div>
         </Card>

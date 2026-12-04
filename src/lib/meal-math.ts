@@ -35,6 +35,32 @@ export function fromMinorUnits(minor: number): number {
   return Number((minor / 100).toFixed(2));
 }
 
+export function getSignedBazarMinor(
+  entry: Pick<BazarEntry, "amount" | "kind">,
+): number {
+  const positiveMinor = toMinorUnits(Math.max(0, entry.amount));
+  return entry.kind === "deduction" ? -positiveMinor : positiveMinor;
+}
+
+export function getSignedBazarAmount(
+  entry: Pick<BazarEntry, "amount" | "kind">,
+): number {
+  return fromMinorUnits(getSignedBazarMinor(entry));
+}
+
+export function getSignedDepositMinor(
+  entry: Pick<DepositEntry, "amount" | "kind">,
+): number {
+  const positiveMinor = toMinorUnits(Math.max(0, entry.amount));
+  return entry.kind === "refund" ? -positiveMinor : positiveMinor;
+}
+
+export function getSignedDepositAmount(
+  entry: Pick<DepositEntry, "amount" | "kind">,
+): number {
+  return fromMinorUnits(getSignedDepositMinor(entry));
+}
+
 export function sanitizeMealCount(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 0;
   if (value <= 0) return 0;
@@ -194,7 +220,8 @@ export function computeMonthLedger(
   for (const entry of bazarEntries) {
     if (entry.day >= 1 && entry.day <= daysInMonth) {
       const idx = entry.day - 1;
-      dayBazarMinors[idx] = (dayBazarMinors[idx] ?? 0) + toMinorUnits(Math.max(0, entry.amount));
+      dayBazarMinors[idx] =
+        (dayBazarMinors[idx] ?? 0) + getSignedBazarMinor(entry);
       dayBazarCounts[idx] = (dayBazarCounts[idx] ?? 0) + 1;
     }
   }
@@ -230,10 +257,12 @@ export function computeMonthLedger(
   const totalLunch = dayLunchTotals.reduce((a, b) => a + b, 0);
   const totalDinner = dayDinnerTotals.reduce((a, b) => a + b, 0);
   const totalMeals = totalLunch + totalDinner;
-  const totalBazarMinor = dayBazarMinors.reduce((a, b) => a + b, 0);
+  const rawTotalBazarMinor = dayBazarMinors.reduce((a, b) => a + b, 0);
+  const totalBazarMinor = Math.max(0, rawTotalBazarMinor);
   const totalBazarCost = fromMinorUnits(totalBazarMinor);
 
-  const mealRate = totalMeals > 0 ? totalBazarCost / totalMeals : 0;
+  const mealRate =
+    totalMeals > 0 && totalBazarMinor > 0 ? totalBazarCost / totalMeals : 0;
 
   // Daily aggregates including cumulative live meal rate trajectory
   const dailyAggregates: DailyAggregate[] = [];
@@ -251,9 +280,12 @@ export function computeMonthLedger(
     cumulativeMeals += mealTotal;
     cumulativeBazarMinor += bazarMinor;
 
-    const cumulativeBazarCost = fromMinorUnits(cumulativeBazarMinor);
+    const clampedCumBazarMinor = Math.max(0, cumulativeBazarMinor);
+    const cumulativeBazarCost = fromMinorUnits(clampedCumBazarMinor);
     const cumulativeMealRate =
-      cumulativeMeals > 0 ? cumulativeBazarCost / cumulativeMeals : 0;
+      cumulativeMeals > 0 && clampedCumBazarMinor > 0
+        ? cumulativeBazarCost / cumulativeMeals
+        : 0;
 
     dailyAggregates.push({
       day,
@@ -322,10 +354,11 @@ export function computeMonthLedger(
     const totalCostMinor = mealCostMinor + utilityShareMinor;
 
     const deposits = depositsByMember.get(item.member.id) ?? [];
-    const totalDepositMinor = deposits.reduce(
-      (sum, dep) => sum + toMinorUnits(Math.max(0, dep.amount)),
+    const rawDepositMinor = deposits.reduce(
+      (sum, dep) => sum + getSignedDepositMinor(dep),
       0,
     );
+    const totalDepositMinor = Math.max(0, rawDepositMinor);
     totalDepositsMinor += totalDepositMinor;
 
     const remainingMinor = totalDepositMinor - totalCostMinor;

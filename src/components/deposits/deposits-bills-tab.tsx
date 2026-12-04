@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Plus, Receipt, Trash2, WalletCards } from "lucide-react";
+import { Minus, Pencil, Plus, Receipt, Trash2, WalletCards } from "lucide-react";
 import {
   Badge,
   Button,
@@ -11,55 +11,115 @@ import {
   Label,
   MemberAvatar,
 } from "@/components/ui/primitives";
-import { formatCurrency, formatSignedCurrency } from "@/lib/meal-math";
+import {
+  formatCurrency,
+  formatSignedCurrency,
+  fromMinorUnits,
+  getSignedDepositAmount,
+  getSignedDepositMinor,
+  toMinorUnits,
+} from "@/lib/meal-math";
 import { depositEntryInputSchema, utilityConfigSchema } from "@/lib/schemas";
 import { cn } from "@/lib/utils";
 import type {
   ComputedMonthLedger,
   CurrencySymbol,
   DepositEntry,
+  DepositEntryKind,
   RosterMember,
   UtilityConfig,
 } from "@/types/mess";
 
-export function DepositsBillsTab({
+export function DepositFormDialog({
+  open,
+  onOpenChange,
   ledger,
-  members,
-  utilityConfig,
   currency,
-  canEdit,
-  onAddDeposit,
-  onDeleteDeposit,
-  onSaveUtilityConfig,
+  initialEntry,
+  defaultMemberId,
+  defaultKind = "deposit",
+  onSubmit,
 }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   ledger: ComputedMonthLedger;
-  members: RosterMember[];
-  utilityConfig: UtilityConfig;
   currency: CurrencySymbol;
-  canEdit: boolean;
-  onAddDeposit: (params: {
+  initialEntry: DepositEntry | null;
+  defaultMemberId?: string;
+  defaultKind?: DepositEntryKind;
+  onSubmit: (params: {
+    depositId?: string;
     memberId: string;
     installmentLabel: string;
     amount: number;
+    kind: DepositEntryKind;
     day: number;
     note: string;
   }) => Promise<void>;
-  onDeleteDeposit: (entry: DepositEntry) => Promise<void>;
-  onSaveUtilityConfig: (config: UtilityConfig) => Promise<void>;
 }) {
-  const [depositOpen, setDepositOpen] = useState(false);
-  const [depMemberId, setDepMemberId] = useState(
-    ledger.memberRows[0]?.member.id ?? "",
+  const effectiveKind: DepositEntryKind = initialEntry?.kind ?? defaultKind;
+  return (
+    <DialogModal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={
+        initialEntry
+          ? "Edit Deposit / Refund Entry"
+          : effectiveKind === "refund"
+            ? "Refund / Deduct Member Deposit"
+            : "Record Member Deposit"
+      }
+      description="Collect deposits or refund/deduct member installments with automatic balance guardrails."
+    >
+      {open ? (
+        <DepositFormBody
+          key={`${initialEntry?.id ?? "new"}-${defaultMemberId ?? ""}-${effectiveKind}`}
+          ledger={ledger}
+          currency={currency}
+          initialEntry={initialEntry}
+          defaultMemberId={defaultMemberId}
+          defaultKind={effectiveKind}
+          onClose={() => onOpenChange(false)}
+          onSubmit={onSubmit}
+        />
+      ) : null}
+    </DialogModal>
   );
-  const [depLabel, setDepLabel] = useState("1st Deposit");
-  const [depAmount, setDepAmount] = useState("");
-  const [depDay, setDepDay] = useState("1");
-  const [depNote, setDepNote] = useState("");
-  const [depError, setDepError] = useState<string | null>(null);
-  const [depSaving, setDepSaving] = useState(false);
+}
 
-  const openDepositForMember = (memberId: string, existingCount: number) => {
-    const nextIdx = existingCount + 1;
+function DepositFormBody({
+  ledger,
+  currency,
+  initialEntry,
+  defaultMemberId,
+  defaultKind,
+  onClose,
+  onSubmit,
+}: {
+  ledger: ComputedMonthLedger;
+  currency: CurrencySymbol;
+  initialEntry: DepositEntry | null;
+  defaultMemberId?: string;
+  defaultKind: DepositEntryKind;
+  onClose: () => void;
+  onSubmit: (params: {
+    depositId?: string;
+    memberId: string;
+    installmentLabel: string;
+    amount: number;
+    kind: DepositEntryKind;
+    day: number;
+    note: string;
+  }) => Promise<void>;
+}) {
+  const firstMember = ledger.memberRows[0];
+  const resolvedDefaultMemberId =
+    initialEntry?.memberId ?? defaultMemberId ?? firstMember?.member.id ?? "";
+
+  const computeDefaultLabel = (targetMemberId: string, targetKind: DepositEntryKind) => {
+    if (targetKind === "refund") return "Refund / Adjustment";
+    const row = ledger.memberRows.find((r) => r.member.id === targetMemberId);
+    const nextIdx = (row?.deposits.filter((d) => d.kind !== "refund").length ?? 0) + 1;
     const ordinal =
       nextIdx === 1
         ? "1st"
@@ -68,21 +128,62 @@ export function DepositsBillsTab({
           : nextIdx === 3
             ? "3rd"
             : `${nextIdx}th`;
-    setDepMemberId(memberId);
-    setDepLabel(`${ordinal} Deposit`);
-    setDepAmount("");
-    setDepDay(String(Math.min(new Date().getDate(), ledger.daysInMonth)));
-    setDepNote("");
-    setDepError(null);
-    setDepositOpen(true);
+    return `${ordinal} Deposit`;
   };
 
-  const handleDepositSubmit = async (e: React.FormEvent) => {
+  const [kind, setKind] = useState<DepositEntryKind>(defaultKind);
+  const [depMemberId, setDepMemberId] = useState(resolvedDefaultMemberId);
+  const [depLabel, setDepLabel] = useState(
+    initialEntry?.installmentLabel ??
+      computeDefaultLabel(resolvedDefaultMemberId, defaultKind),
+  );
+  const [depAmount, setDepAmount] = useState(
+    initialEntry ? String(initialEntry.amount) : "",
+  );
+  const [depDay, setDepDay] = useState(
+    String(
+      initialEntry?.day ?? Math.min(new Date().getDate(), ledger.daysInMonth),
+    ),
+  );
+  const [depNote, setDepNote] = useState(initialEntry?.note ?? "");
+  const [depError, setDepError] = useState<string | null>(null);
+  const [depSaving, setDepSaving] = useState(false);
+
+  const selectedRow = ledger.memberRows.find(
+    (r) => r.member.id === depMemberId,
+  );
+  const otherMemberDepositMinor = selectedRow
+    ? selectedRow.totalDepositMinor -
+      (initialEntry && initialEntry.memberId === depMemberId
+        ? getSignedDepositMinor(initialEntry)
+        : 0)
+    : 0;
+  const maxRefundableMinor = Math.max(0, otherMemberDepositMinor);
+  const maxRefundable = fromMinorUnits(maxRefundableMinor);
+
+  const handleModeSwitch = (nextKind: DepositEntryKind) => {
+    setDepError(null);
+    setKind(nextKind);
+    if (!initialEntry) {
+      setDepLabel(computeDefaultLabel(depMemberId, nextKind));
+    }
+  };
+
+  const handleMemberChange = (nextMemberId: string) => {
+    setDepMemberId(nextMemberId);
+    setDepError(null);
+    if (!initialEntry) {
+      setDepLabel(computeDefaultLabel(nextMemberId, kind));
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = depositEntryInputSchema.safeParse({
       memberId: depMemberId,
       installmentLabel: depLabel,
       amount: Number(depAmount),
+      kind,
       day: Number(depDay),
       note: depNote,
     });
@@ -97,17 +198,218 @@ export function DepositsBillsTab({
       return;
     }
 
+    const inputMinor = toMinorUnits(parsed.data.amount);
+    if (parsed.data.kind === "refund" && inputMinor > maxRefundableMinor) {
+      setDepError(
+        `Refund exceeds ${selectedRow?.member.displayName ?? "member"}'s available deposit (max ${formatCurrency(maxRefundable, currency)}).`,
+      );
+      return;
+    }
+
+    if (
+      parsed.data.kind === "deposit" &&
+      otherMemberDepositMinor + inputMinor < 0
+    ) {
+      setDepError(
+        "Cannot lower this deposit below existing refunds issued to this member.",
+      );
+      return;
+    }
+
     setDepSaving(true);
     setDepError(null);
     try {
-      await onAddDeposit(parsed.data);
-      setDepositOpen(false);
+      await onSubmit({
+        depositId: initialEntry?.id,
+        ...parsed.data,
+      });
+      onClose();
     } catch (err) {
       setDepError(err instanceof Error ? err.message : "Failed to save");
     } finally {
       setDepSaving(false);
     }
   };
+
+  return (
+    <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+      <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-950">
+        <button
+          type="button"
+          onClick={() => handleModeSwitch("deposit")}
+          className={cn(
+            "flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition cursor-pointer",
+            kind === "deposit"
+              ? "bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100"
+              : "text-slate-500",
+          )}
+        >
+          <Plus className="h-3.5 w-3.5 text-emerald-600" />
+          Collect Deposit
+        </button>
+        <button
+          type="button"
+          onClick={() => handleModeSwitch("refund")}
+          className={cn(
+            "flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition cursor-pointer",
+            kind === "refund"
+              ? "bg-rose-600 text-white shadow-xs dark:bg-rose-500"
+              : "text-slate-500",
+          )}
+        >
+          <Minus className="h-3.5 w-3.5" />
+          Refund / Deduct
+        </button>
+      </div>
+
+      {kind === "refund" ? (
+        <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-200">
+          Subtract or refund from{" "}
+          <strong>{selectedRow?.member.displayName ?? "member"}</strong>&apos;s
+          collected deposits (max refundable:{" "}
+          <strong className="tabular-nums">
+            {formatCurrency(maxRefundable, currency)}
+          </strong>
+          ).
+        </div>
+      ) : null}
+
+      <div>
+        <Label htmlFor="dep-member">Member</Label>
+        <select
+          id="dep-member"
+          value={depMemberId}
+          onChange={(e) => handleMemberChange(e.target.value)}
+          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100"
+        >
+          {ledger.memberRows.map((row) => (
+            <option key={row.member.id} value={row.member.id}>
+              {row.member.displayName} (Collected:{" "}
+              {formatCurrency(row.totalDeposit, currency, 0)})
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div>
+          <Label htmlFor="dep-label">
+            {kind === "refund" ? "Reason / Label" : "Installment"}
+          </Label>
+          <Input
+            id="dep-label"
+            type="text"
+            value={depLabel}
+            onChange={(e) => setDepLabel(e.target.value)}
+            className="mt-1"
+            required
+          />
+        </div>
+        <div>
+          <Label htmlFor="dep-amount">
+            {kind === "refund"
+              ? `Refund Amount (${currency})`
+              : `Amount (${currency})`}
+          </Label>
+          <Input
+            id="dep-amount"
+            type="number"
+            step="0.01"
+            min="0.01"
+            placeholder={kind === "refund" ? "200" : "1000"}
+            value={depAmount}
+            onChange={(e) => setDepAmount(e.target.value)}
+            className="mt-1 tabular-nums"
+            autoFocus
+            required
+          />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div>
+          <Label htmlFor="dep-day">Day (1–{ledger.daysInMonth})</Label>
+          <Input
+            id="dep-day"
+            type="number"
+            min={1}
+            max={ledger.daysInMonth}
+            value={depDay}
+            onChange={(e) => setDepDay(e.target.value)}
+            className="mt-1 tabular-nums"
+            required
+          />
+        </div>
+        <div>
+          <Label htmlFor="dep-note">
+            {kind === "refund" ? "Refund Note" : "Note (Optional)"}
+          </Label>
+          <Input
+            id="dep-note"
+            type="text"
+            placeholder={
+              kind === "refund" ? "Mistake correction / Returned cash" : "bKash / Cash / Nagad"
+            }
+            value={depNote}
+            onChange={(e) => setDepNote(e.target.value)}
+            className="mt-1"
+          />
+        </div>
+      </div>
+
+      {depError ? (
+        <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300">
+          {depError}
+        </p>
+      ) : null}
+
+      <div className="flex justify-end gap-2 pt-2">
+        <Button type="button" variant="secondary" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          variant={kind === "refund" ? "danger" : "emerald"}
+          disabled={depSaving}
+        >
+          {depSaving
+            ? "Saving..."
+            : initialEntry
+              ? "Save Changes"
+              : kind === "refund"
+                ? "Record Refund"
+                : "Record Deposit"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+export function DepositsBillsTab({
+  ledger,
+  members,
+  utilityConfig,
+  currency,
+  canEdit,
+  onOpenAddDeposit,
+  onOpenDeductDeposit,
+  onOpenEditDeposit,
+  onDeleteDeposit,
+  onSaveUtilityConfig,
+}: {
+  ledger: ComputedMonthLedger;
+  members: RosterMember[];
+  utilityConfig: UtilityConfig;
+  currency: CurrencySymbol;
+  canEdit: boolean;
+  onOpenAddDeposit: (memberId?: string) => void;
+  onOpenDeductDeposit: (memberId?: string) => void;
+  onOpenEditDeposit: (entry: DepositEntry) => void;
+  onDeleteDeposit: (entry: DepositEntry) => Promise<void>;
+  onSaveUtilityConfig: (config: UtilityConfig) => Promise<void>;
+}) {
+  const [confirmDeleteDep, setConfirmDeleteDep] =
+    useState<DepositEntry | null>(null);
 
   return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
@@ -129,19 +431,26 @@ export function DepositsBillsTab({
             </p>
           </div>
           {canEdit && ledger.memberRows.length > 0 ? (
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                const first = ledger.memberRows[0];
-                if (first) {
-                  openDepositForMember(first.member.id, first.deposits.length);
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onOpenAddDeposit(ledger.memberRows[0]?.member.id)}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Record Deposit
+              </Button>
+              <Button
+                variant="outlineDanger"
+                size="sm"
+                onClick={() =>
+                  onOpenDeductDeposit(ledger.memberRows[0]?.member.id)
                 }
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Record Deposit
-            </Button>
+              >
+                <Minus className="h-3.5 w-3.5" />
+                Refund / Deduct
+              </Button>
+            </div>
           ) : null}
         </div>
 
@@ -192,51 +501,93 @@ export function DepositsBillsTab({
                     </div>
 
                     {canEdit ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() =>
-                          openDepositForMember(
-                            row.member.id,
-                            row.deposits.length,
-                          )
-                        }
-                      >
-                        + Add
-                      </Button>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => onOpenAddDeposit(row.member.id)}
+                        >
+                          + Add
+                        </Button>
+                        {row.totalDepositMinor > 0 ? (
+                          <Button
+                            variant="outlineDanger"
+                            size="sm"
+                            onClick={() => onOpenDeductDeposit(row.member.id)}
+                          >
+                            − Deduct
+                          </Button>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
                 </div>
 
                 {row.deposits.length > 0 ? (
                   <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-100 pt-2.5 dark:border-slate-800/80">
-                    {row.deposits.map((dep) => (
-                      <div
-                        key={dep.id}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs tabular-nums dark:border-slate-800 dark:bg-slate-950"
-                      >
-                        <span className="font-medium text-slate-600 dark:text-slate-300">
-                          {dep.installmentLabel}:
-                        </span>
-                        <span className="font-bold text-emerald-700 dark:text-emerald-400">
-                          {formatCurrency(dep.amount, currency)}
-                        </span>
-                        <span className="text-[10px] text-slate-400">
-                          (D{dep.day}
-                          {dep.note ? ` • ${dep.note}` : ""})
-                        </span>
-                        {canEdit ? (
-                          <button
-                            type="button"
-                            aria-label={`Delete ${dep.installmentLabel} for ${row.member.displayName}`}
-                            onClick={() => void onDeleteDeposit(dep)}
-                            className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
+                    {row.deposits.map((dep) => {
+                      const isRefund = dep.kind === "refund";
+                      return (
+                        <div
+                          key={dep.id}
+                          className={cn(
+                            "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs tabular-nums",
+                            isRefund
+                              ? "border-rose-200 bg-rose-50/70 dark:border-rose-900/60 dark:bg-rose-950/30"
+                              : "border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950",
+                          )}
+                        >
+                          {isRefund ? (
+                            <Badge
+                              tone="rose"
+                              className="px-1.5 py-0 text-[10px]"
+                            >
+                              Refund
+                            </Badge>
+                          ) : null}
+                          <span className="font-medium text-slate-600 dark:text-slate-300">
+                            {dep.installmentLabel}:
+                          </span>
+                          <span
+                            className={cn(
+                              "font-bold",
+                              isRefund
+                                ? "text-rose-600 dark:text-rose-400"
+                                : "text-emerald-700 dark:text-emerald-400",
+                            )}
                           >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        ) : null}
-                      </div>
-                    ))}
+                            {formatCurrency(
+                              getSignedDepositAmount(dep),
+                              currency,
+                            )}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            (D{dep.day}
+                            {dep.note ? ` • ${dep.note}` : ""})
+                          </span>
+                          {canEdit ? (
+                            <div className="ml-0.5 flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                aria-label={`Edit ${dep.installmentLabel} for ${row.member.displayName}`}
+                                onClick={() => onOpenEditDeposit(dep)}
+                                className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete ${dep.installmentLabel} for ${row.member.displayName}`}
+                                onClick={() => setConfirmDeleteDep(dep)}
+                                className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="mt-2 text-xs text-slate-400">
@@ -324,105 +675,56 @@ export function DepositsBillsTab({
         )}
       </Card>
 
-      {/* Record Deposit Modal */}
+      {/* Delete Deposit Confirmation Modal */}
       <DialogModal
-        open={depositOpen}
-        onOpenChange={setDepositOpen}
-        title="Record Member Deposit"
-        description="Log a deposit installment (1st, 2nd, 3rd, or extra top-up)."
+        open={confirmDeleteDep !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDeleteDep(null);
+        }}
+        title={
+          confirmDeleteDep?.kind === "refund"
+            ? "Delete Refund Entry?"
+            : "Delete Deposit Entry?"
+        }
+        description="This removes the installment and immediately updates member balance & Mess Cash."
+        maxWidth="max-w-md"
       >
-        <form onSubmit={(e) => void handleDepositSubmit(e)} className="space-y-4">
-          <div>
-            <Label htmlFor="dep-member">Member</Label>
-            <select
-              id="dep-member"
-              value={depMemberId}
-              onChange={(e) => setDepMemberId(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100"
-            >
-              {ledger.memberRows.map((row) => (
-                <option key={row.member.id} value={row.member.id}>
-                  {row.member.displayName}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <Label htmlFor="dep-label">Installment</Label>
-              <Input
-                id="dep-label"
-                type="text"
-                value={depLabel}
-                onChange={(e) => setDepLabel(e.target.value)}
-                className="mt-1"
-                required
-              />
+        {confirmDeleteDep ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm dark:border-slate-800 dark:bg-slate-950">
+              <p className="font-semibold text-slate-900 dark:text-slate-100">
+                {confirmDeleteDep.installmentLabel} •{" "}
+                {formatCurrency(
+                  getSignedDepositAmount(confirmDeleteDep),
+                  currency,
+                )}
+              </p>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Day {confirmDeleteDep.day}
+                {confirmDeleteDep.note ? ` • ${confirmDeleteDep.note}` : ""}
+              </p>
             </div>
-            <div>
-              <Label htmlFor="dep-amount">Amount ({currency})</Label>
-              <Input
-                id="dep-amount"
-                type="number"
-                step="0.01"
-                min="0.01"
-                placeholder="1000"
-                value={depAmount}
-                onChange={(e) => setDepAmount(e.target.value)}
-                className="mt-1 tabular-nums"
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="secondary"
                 autoFocus
-                required
-              />
+                onClick={() => setConfirmDeleteDep(null)}
+              >
+                Keep Entry
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  const target = confirmDeleteDep;
+                  setConfirmDeleteDep(null);
+                  void onDeleteDeposit(target);
+                }}
+              >
+                Delete Entry
+              </Button>
             </div>
           </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <Label htmlFor="dep-day">Day (1–{ledger.daysInMonth})</Label>
-              <Input
-                id="dep-day"
-                type="number"
-                min={1}
-                max={ledger.daysInMonth}
-                value={depDay}
-                onChange={(e) => setDepDay(e.target.value)}
-                className="mt-1 tabular-nums"
-                required
-              />
-            </div>
-            <div>
-              <Label htmlFor="dep-note">Note (Optional)</Label>
-              <Input
-                id="dep-note"
-                type="text"
-                placeholder="bKash / Cash / Nagad"
-                value={depNote}
-                onChange={(e) => setDepNote(e.target.value)}
-                className="mt-1"
-              />
-            </div>
-          </div>
-
-          {depError ? (
-            <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-              {depError}
-            </p>
-          ) : null}
-
-          <div className="flex justify-end gap-2 pt-2">
-            <Button
-              type="button"
-              variant="secondary"
-              onClick={() => setDepositOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" variant="emerald" disabled={depSaving}>
-              {depSaving ? "Saving..." : "Record Deposit"}
-            </Button>
-          </div>
-        </form>
+        ) : null}
       </DialogModal>
     </div>
   );

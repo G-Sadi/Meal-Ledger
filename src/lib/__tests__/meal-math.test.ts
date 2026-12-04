@@ -5,6 +5,8 @@ import {
   formatCurrency,
   formatSignedCurrency,
   getDaysInMonth,
+  getSignedBazarAmount,
+  getSignedDepositAmount,
 } from "@/lib/meal-math";
 import type {
   BazarEntry,
@@ -240,5 +242,209 @@ describe("meal-math financial engine", () => {
     expect(formatSignedCurrency(240, "৳")).toBe("+৳240.00");
     expect(formatSignedCurrency(-240, "৳")).toBe("-৳240.00");
     expect(formatSignedCurrency(0, "৳")).toBe("৳0.00");
+  });
+
+  it("handles bazar deductions accurately without floating-point drift and clamps negative over-deductions safely", () => {
+    const members = [makeMember("sadi", "Sadi", 0), makeMember("rafiq", "Rafiq", 1)];
+    const mealsByMember: Record<string, MealDaysMap> = {
+      sadi: { "1": { l: 1, d: 1 }, "2": { l: 1, d: 1 } }, // 4 meals
+      rafiq: { "1": { l: 2, d: 1 }, "2": { l: 2, d: 1 } }, // 6 meals
+    };
+    const bazar: BazarEntry[] = [
+      {
+        id: "b1",
+        monthKey: "2026-12",
+        day: 1,
+        dateIso: "2026-12-01",
+        amount: 600.45,
+        kind: "expense",
+        items: "chicken, rice",
+        shopperMemberId: "sadi",
+        shopperName: "Sadi",
+        createdByUid: "u1",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "b2",
+        monthKey: "2026-12",
+        day: 2,
+        dateIso: "2026-12-02",
+        amount: 400.3,
+        kind: "expense",
+        items: "fish, veg",
+        shopperMemberId: "rafiq",
+        shopperName: "Rafiq",
+        createdByUid: "u1",
+        createdAt: 2,
+        updatedAt: 2,
+      },
+      {
+        id: "b3",
+        monthKey: "2026-12",
+        day: 2,
+        dateIso: "2026-12-02",
+        amount: 200.75,
+        kind: "deduction",
+        items: "Returned excess oil & correction",
+        shopperMemberId: "sadi",
+        shopperName: "Sadi",
+        createdByUid: "u1",
+        createdAt: 3,
+        updatedAt: 3,
+      },
+    ];
+    const deposits: DepositEntry[] = [
+      {
+        id: "d1",
+        monthKey: "2026-12",
+        memberId: "sadi",
+        installmentLabel: "1st Deposit",
+        amount: 500,
+        day: 1,
+        note: "Cash",
+        createdByUid: "u1",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "d2",
+        monthKey: "2026-12",
+        memberId: "rafiq",
+        installmentLabel: "1st Deposit",
+        amount: 500,
+        day: 1,
+        note: "bKash",
+        createdByUid: "u1",
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    ];
+
+    const ledger = computeMonthLedger({
+      year: 2026,
+      month: 12,
+      members,
+      mealsByMember,
+      bazarEntries: bazar,
+      depositEntries: deposits,
+      utilityConfig: emptyUtility,
+    });
+
+    // 600.45 + 400.30 - 200.75 = 800.00 exact without floating-point drift
+    expect(getSignedBazarAmount(bazar[2]!)).toBe(-200.75);
+    expect(ledger.totalBazarMinor).toBe(80000);
+    expect(ledger.totalBazarCost).toBe(800);
+    expect(ledger.totalMeals).toBe(10);
+    expect(ledger.mealRate).toBe(80);
+    // Cash Remaining = 1000 - 800 = +200
+    expect(ledger.messCashRemainingMinor).toBe(20000);
+    expect(ledger.messCashRemaining).toBe(200);
+    expect(ledger.memberRows[0]?.mealCost).toBe(320); // 4 * 80
+    expect(ledger.memberRows[1]?.mealCost).toBe(480); // 6 * 80
+
+    // Extreme over-deduction edge case clamps totalBazarCost and mealRate to >= 0 cleanly
+    const clamped = computeMonthLedger({
+      year: 2026,
+      month: 12,
+      members,
+      mealsByMember,
+      bazarEntries: [
+        { ...bazar[0]!, amount: 100 },
+        { ...bazar[2]!, amount: 300 },
+      ],
+      depositEntries: deposits,
+      utilityConfig: emptyUtility,
+    });
+    expect(clamped.totalBazarMinor).toBe(0);
+    expect(clamped.totalBazarCost).toBe(0);
+    expect(clamped.mealRate).toBe(0);
+    expect(clamped.memberRows[0]?.mealCostMinor).toBe(0);
+    expect(clamped.memberRows[1]?.mealCostMinor).toBe(0);
+  });
+
+  it("handles member deposit refunds and updates remaining balances & totalCollected cleanly", () => {
+    const members = [makeMember("sadi", "Sadi", 0), makeMember("rafiq", "Rafiq", 1)];
+    const mealsByMember: Record<string, MealDaysMap> = {
+      sadi: { "1": { l: 2, d: 3 } }, // 5 meals
+      rafiq: { "1": { l: 2, d: 3 } }, // 5 meals
+    };
+    const bazar: BazarEntry[] = [
+      {
+        id: "b1",
+        monthKey: "2026-12",
+        day: 1,
+        dateIso: "2026-12-01",
+        amount: 600,
+        items: "meat, rice",
+        shopperMemberId: "sadi",
+        shopperName: "Sadi",
+        createdByUid: "u1",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    const deposits: DepositEntry[] = [
+      {
+        id: "d1",
+        monthKey: "2026-12",
+        memberId: "sadi",
+        installmentLabel: "1st Deposit",
+        amount: 500.5,
+        kind: "deposit",
+        day: 1,
+        note: "Cash",
+        createdByUid: "u1",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "d2",
+        monthKey: "2026-12",
+        memberId: "sadi",
+        installmentLabel: "Refund Adjustment",
+        amount: 100.25,
+        kind: "refund",
+        day: 2,
+        note: "Overpayment refund",
+        createdByUid: "u1",
+        createdAt: 2,
+        updatedAt: 2,
+      },
+      {
+        id: "d3",
+        monthKey: "2026-12",
+        memberId: "rafiq",
+        installmentLabel: "1st Deposit",
+        amount: 300,
+        kind: "deposit",
+        day: 1,
+        note: "Nagad",
+        createdByUid: "u1",
+        createdAt: 3,
+        updatedAt: 3,
+      },
+    ];
+
+    const ledger = computeMonthLedger({
+      year: 2026,
+      month: 12,
+      members,
+      mealsByMember,
+      bazarEntries: bazar,
+      depositEntries: deposits,
+      utilityConfig: emptyUtility,
+    });
+
+    expect(getSignedDepositAmount(deposits[1]!)).toBe(-100.25);
+    // Sadi collected: 500.50 - 100.25 = 400.25; Rafiq: 300.00 -> Total Collected: 700.25
+    expect(ledger.memberRows[0]?.totalDeposit).toBe(400.25);
+    expect(ledger.memberRows[1]?.totalDeposit).toBe(300);
+    expect(ledger.totalDepositsCollected).toBe(700.25);
+    // Each member has 5/10 * 600 = 300.00 meal cost
+    expect(ledger.memberRows[0]?.remaining).toBe(100.25); // 400.25 - 300.00
+    expect(ledger.memberRows[1]?.remaining).toBe(0); // 300.00 - 300.00
+    // Mess Cash Remaining = 700.25 - 600.00 = 100.25
+    expect(ledger.messCashRemaining).toBe(100.25);
   });
 });

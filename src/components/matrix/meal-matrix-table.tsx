@@ -823,12 +823,17 @@ export function MealMatrixTable({
                         title={`Log or view bazar for Day ${agg.day}`}
                         className="rounded px-1 py-0.5 text-[11px] font-semibold hover:bg-amber-200/60 dark:hover:bg-amber-900/40"
                       >
-                        {agg.bazarCost > 0
+                        {agg.bazarMinor !== 0
                           ? formatCurrency(agg.bazarCost, currency, 0)
                           : "—"}
                       </button>
-                    ) : agg.bazarCost > 0 ? (
-                      <span className="text-[11px]">
+                    ) : agg.bazarMinor !== 0 ? (
+                      <span
+                        className={cn(
+                          "text-[11px]",
+                          agg.bazarMinor < 0 && "text-rose-600 dark:text-rose-400",
+                        )}
+                      >
                         {formatCurrency(agg.bazarCost, currency, 0)}
                       </span>
                     ) : (

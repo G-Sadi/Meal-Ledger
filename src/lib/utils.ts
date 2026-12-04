@@ -38,3 +38,12 @@ export function generateInviteCode(): string {
   }
   return `ML-${suffix}`;
 }
+
+export function generateHandoverCode(): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let suffix = "";
+  for (let i = 0; i < 6; i += 1) {
+    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return `HM-${suffix}`;
+}

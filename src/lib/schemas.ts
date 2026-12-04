@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { normalizePhoneNumber } from "@/lib/phone";
 
 export const CURRENCY_OPTIONS = ["৳", "$", "₹", "€", "£"] as const;
 
@@ -7,6 +8,27 @@ export const currencySchema = z.enum(CURRENCY_OPTIONS);
 export const monthKeySchema = z
   .string()
   .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Month must use YYYY-MM format");
+
+export const e164PhoneSchema = z
+  .string()
+  .trim()
+  .transform((val, ctx) => {
+    const normalized = normalizePhoneNumber(val);
+    if (!normalized) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "Enter a valid phone number (e.g. 01712345678 or +8801712345678)",
+      });
+      return z.NEVER;
+    }
+    return normalized;
+  });
+
+export const otpCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{6}$/, "Enter the 6-digit OTP verification code");
 
 export const mealCountSchema = z
   .number()
@@ -47,9 +69,18 @@ export const joinInviteSchema = z.object({
     .regex(/^[A-Z0-9-]{6,16}$/, "Enter a valid 6–16 character invite code"),
 });
 
+export const handoverCodeSchema = z.object({
+  handoverCode: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[A-Z0-9-]{6,16}$/, "Enter a valid 6–16 character handover code"),
+});
+
 export const bazarEntryInputSchema = z.object({
   day: z.number().int().min(1).max(31),
   amount: moneyAmountSchema,
+  kind: z.enum(["expense", "deduction"]).default("expense"),
   items: z
     .string()
     .trim()
@@ -71,6 +102,7 @@ export const depositEntryInputSchema = z.object({
     .min(1, "Installment label is required")
     .max(40, "Label must be 40 characters or fewer"),
   amount: moneyAmountSchema,
+  kind: z.enum(["deposit", "refund"]).default("deposit"),
   day: z.number().int().min(1).max(31),
   note: z.string().trim().max(200, "Note must be 200 characters or fewer"),
 });
@@ -97,4 +129,33 @@ export const memberInputSchema = z.object({
       z.string().trim().email("Enter a valid email address").max(120),
     ])
     .optional(),
+  phoneInvite: z
+    .union([z.literal(""), e164PhoneSchema])
+    .optional(),
 });
+
+export const managerTransferInitiateSchema = z
+  .object({
+    targetUid: z.string().trim().max(128).nullable(),
+    targetEmail: z
+      .union([
+        z.null(),
+        z.string().trim().email("Enter a valid target email").max(120),
+      ]),
+    targetPhone: z.union([z.null(), e164PhoneSchema]),
+    targetMemberId: z.string().trim().max(64).nullable(),
+    targetName: z
+      .string()
+      .trim()
+      .min(1, "Nominee name is required")
+      .max(80, "Name must be 80 characters or fewer"),
+    targetMonthKey: monthKeySchema,
+  })
+  .refine(
+    (data) =>
+      Boolean(data.targetUid || data.targetEmail || data.targetPhone),
+    {
+      message:
+        "Specify a joined member account, an email address, or a phone number for the nominee.",
+    },
+  );

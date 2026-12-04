@@ -2,6 +2,8 @@ export type CurrencySymbol = "৳" | "$" | "₹" | "€" | "£";
 
 export type UserRole = "manager" | "member";
 
+export type AuthPortalMode = "manager" | "member";
+
 export type MemberStatus = "active" | "archived";
 
 export type MealType = "l" | "d";
@@ -24,6 +26,7 @@ export type MealDaysMap = Record<string, DayMealCount>;
 export interface UserProfile {
   uid: string;
   email: string | null;
+  phoneNumber: string | null;
   displayName: string;
   photoURL: string | null;
   activeMessId: string | null;
@@ -46,6 +49,7 @@ export interface MessWorkspace {
   managerName: string;
   inviteCode: string;
   inviteActive: boolean;
+  lastTransferId?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -55,7 +59,13 @@ export interface MessMembership {
   role: UserRole;
   displayName: string;
   linkedMemberId: string | null;
-  joinSource: "creator" | "invite_code" | "email_invite" | "manager_added";
+  joinSource:
+    | "creator"
+    | "invite_code"
+    | "email_invite"
+    | "phone_invite"
+    | "manager_transfer"
+    | "manager_added";
   inviteCodeUsed: string | null;
   joinedAt: number;
 }
@@ -78,6 +88,46 @@ export interface EmailInvite {
   createdAt: number;
 }
 
+export interface PhoneInvite {
+  phoneNumber: string;
+  memberId: string;
+  messId: string;
+  messName: string;
+  createdAt: number;
+}
+
+export type ManagerTransferStatus = "pending" | "accepted" | "cancelled";
+
+export interface ManagerTransfer {
+  id: string;
+  messId: string;
+  messName: string;
+  fromUid: string;
+  fromName: string;
+  targetUid: string | null;
+  targetEmail: string | null;
+  targetPhone: string | null;
+  targetMemberId: string | null;
+  targetName: string;
+  targetMonthKey: string;
+  handoverCode: string;
+  status: ManagerTransferStatus;
+  acceptedByUid: string | null;
+  createdAt: number;
+  expiresAt: number;
+  acceptedAt: number | null;
+}
+
+export interface ManagerTransferCodeLookup {
+  code: string;
+  messId: string;
+  transferId: string;
+  messName: string;
+  targetMonthKey: string;
+  active: boolean;
+  createdAt: number;
+}
+
 export type UtilitySplitMode = "equal" | "custom";
 
 export interface UtilityConfig {
@@ -95,6 +145,8 @@ export interface MonthDocument {
   year: number;
   month: number;
   label: string;
+  managerUid: string;
+  managerName: string;
   utilityConfig: UtilityConfig;
   isLocked: boolean;
   createdAt: number;
@@ -108,12 +160,15 @@ export interface MemberMonthMeals {
   updatedAt: number;
 }
 
+export type BazarEntryKind = "expense" | "deduction";
+
 export interface BazarEntry {
   id: string;
   monthKey: string;
   day: number;
   dateIso: string;
   amount: number;
+  kind?: BazarEntryKind;
   items: string;
   shopperMemberId: string | null;
   shopperName: string;
@@ -122,12 +177,15 @@ export interface BazarEntry {
   updatedAt: number;
 }
 
+export type DepositEntryKind = "deposit" | "refund";
+
 export interface DepositEntry {
   id: string;
   monthKey: string;
   memberId: string;
   installmentLabel: string;
   amount: number;
+  kind?: DepositEntryKind;
   day: number;
   note: string;
   createdByUid: string;
@@ -138,9 +196,11 @@ export interface DepositEntry {
 export type AuditActionType =
   | "meal_updated"
   | "bazar_added"
+  | "bazar_deducted"
   | "bazar_updated"
   | "bazar_deleted"
   | "deposit_added"
+  | "deposit_refunded"
   | "deposit_updated"
   | "deposit_deleted"
   | "bills_updated"
@@ -148,7 +208,10 @@ export type AuditActionType =
   | "member_updated"
   | "csv_imported"
   | "month_created"
-  | "settings_updated";
+  | "settings_updated"
+  | "manager_transfer_initiated"
+  | "manager_transfer_cancelled"
+  | "manager_transferred";
 
 export interface AuditLogEntry {
   id: string;

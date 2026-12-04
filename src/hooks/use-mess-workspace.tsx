@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -22,25 +23,39 @@ import type { ParsedMessCsv } from "@/lib/csv-parser";
 import { createInitialDemoState, type DemoStoreState } from "@/lib/demo-seed";
 import { getFirebaseClients } from "@/lib/firebase";
 import {
+  acceptManagerTransfer as fsAcceptManagerTransfer,
   addBazarEntry as fsAddBazarEntry,
   addDepositEntry as fsAddDepositEntry,
   addRosterMember as fsAddRosterMember,
   assignEmailInvite as fsAssignEmailInvite,
+  assignPhoneInvite as fsAssignPhoneInvite,
+  cancelManagerTransfer as fsCancelManagerTransfer,
   createMessWorkspace as fsCreateMessWorkspace,
   createMonthDocument as fsCreateMonthDocument,
   deleteBazarEntry as fsDeleteBazarEntry,
   deleteDepositEntry as fsDeleteDepositEntry,
+  findManagerTransferByCode as fsFindManagerTransferByCode,
   importCsvIntoMonth as fsImportCsvIntoMonth,
+  initiateManagerTransfer as fsInitiateManagerTransfer,
   joinMessByInviteCode as fsJoinMessByInviteCode,
   linkSelfMemberRow as fsLinkSelfMemberRow,
+  mapManagerTransferDoc,
   setActiveMessOnProfile,
+  syncUserMessRefRole as fsSyncUserMessRefRole,
   timestampToMillis,
   updateBazarEntry as fsUpdateBazarEntry,
+  updateDepositEntry as fsUpdateDepositEntry,
   updateMealCell as fsUpdateMealCell,
   updateMemberStatus as fsUpdateMemberStatus,
   updateMessSettings as fsUpdateMessSettings,
   updateUtilityConfig as fsUpdateUtilityConfig,
 } from "@/lib/firestore-service";
+import {
+  applyManagerHandoverTransition,
+  canInitiateManagerTransfer,
+  isMatchingTransferRecipient,
+  resolveEffectiveUserRole,
+} from "@/lib/handover-logic";
 import {
   computeMonthLedger,
   formatDateIso,
@@ -49,21 +64,31 @@ import {
   getDaysInMonth,
   parseMonthKey,
 } from "@/lib/meal-math";
-import { generateInviteCode, pickAvatarColor, slugifyMemberId } from "@/lib/utils";
+import { normalizePhoneNumber } from "@/lib/phone";
+import {
+  generateHandoverCode,
+  generateInviteCode,
+  pickAvatarColor,
+  slugifyMemberId,
+} from "@/lib/utils";
 import type {
   AuditActionType,
   AuditLogEntry,
   BazarEntry,
+  BazarEntryKind,
   ComputedMonthLedger,
   CurrencySymbol,
   DepositEntry,
+  DepositEntryKind,
   EmailInvite,
+  ManagerTransfer,
   MealDaysMap,
   MealType,
   MemberStatus,
   MessMembership,
   MessWorkspace,
   MonthDocument,
+  PhoneInvite,
   RosterMember,
   UserRole,
   UtilityConfig,
@@ -82,6 +107,9 @@ interface MessWorkspaceContextValue {
   setPreviewAsMember: (val: boolean) => void;
   members: RosterMember[];
   emailInvites: EmailInvite[];
+  phoneInvites: PhoneInvite[];
+  managerTransfers: ManagerTransfer[];
+  pendingTransfersForMe: ManagerTransfer[];
   months: MonthDocument[];
   activeMonth: MonthDocument | null;
   activeMonthKey: string;
@@ -113,34 +141,70 @@ interface MessWorkspaceContextValue {
   addBazar: (params: {
     day: number;
     amount: number;
+    kind?: BazarEntryKind;
     items: string;
     shopperMemberId: string | null;
     shopperName: string;
+    skipUndoToast?: boolean;
   }) => Promise<void>;
   editBazar: (params: {
     entryId: string;
     day: number;
     amount: number;
+    kind?: BazarEntryKind;
     items: string;
     shopperMemberId: string | null;
     shopperName: string;
   }) => Promise<void>;
-  removeBazar: (entry: BazarEntry) => Promise<void>;
+  removeBazar: (
+    entry: BazarEntry,
+    options?: { skipUndoToast?: boolean },
+  ) => Promise<void>;
   addDeposit: (params: {
     memberId: string;
     installmentLabel: string;
     amount: number;
+    kind?: DepositEntryKind;
+    day: number;
+    note: string;
+    skipUndoToast?: boolean;
+  }) => Promise<void>;
+  editDeposit: (params: {
+    depositId: string;
+    memberId: string;
+    installmentLabel: string;
+    amount: number;
+    kind?: DepositEntryKind;
     day: number;
     note: string;
   }) => Promise<void>;
-  removeDeposit: (entry: DepositEntry) => Promise<void>;
+  removeDeposit: (
+    entry: DepositEntry,
+    options?: { skipUndoToast?: boolean },
+  ) => Promise<void>;
   saveUtilityConfig: (utilityConfig: UtilityConfig) => Promise<void>;
   addMember: (params: {
     displayName: string;
     emailInvite?: string;
+    phoneInvite?: string;
   }) => Promise<void>;
   toggleMemberStatus: (member: RosterMember) => Promise<void>;
   sendMemberEmailInvite: (memberId: string, email: string) => Promise<void>;
+  sendMemberPhoneInvite: (memberId: string, phoneNumber: string) => Promise<void>;
+  initiateTransfer: (params: {
+    targetUid: string | null;
+    targetEmail: string | null;
+    targetPhone: string | null;
+    targetMemberId: string | null;
+    targetName: string;
+    targetMonthKey: string;
+  }) => Promise<{ transferId: string; handoverCode: string } | null>;
+  cancelTransfer: (transfer: ManagerTransfer) => Promise<void>;
+  acceptTransfer: (
+    transfer: ManagerTransfer,
+    handoverCode?: string,
+  ) => Promise<boolean>;
+  acceptTransferByCode: (handoverCode: string) => Promise<boolean>;
   saveMessSettings: (params: {
     name: string;
     currency: CurrencySymbol;
@@ -168,7 +232,16 @@ export function MessWorkspaceProvider({
 }: {
   children: React.ReactNode;
 }) {
-  const { mode, user, activeMessId, messRefs, demoActorRole } = useAuth();
+  const {
+    mode,
+    user,
+    authPortal,
+    activeMessId,
+    messRefs,
+    demoActorRole,
+    pendingManagerTransfers,
+    refreshPendingTransfers,
+  } = useAuth();
   const { pushToast } = useToast();
 
   const isDemoMode = mode === "demo";
@@ -185,6 +258,10 @@ export function MessWorkspaceProvider({
   const [liveMemberships, setLiveMemberships] = useState<MessMembership[]>([]);
   const [liveMembers, setLiveMembers] = useState<RosterMember[]>([]);
   const [liveEmailInvites, setLiveEmailInvites] = useState<EmailInvite[]>([]);
+  const [livePhoneInvites, setLivePhoneInvites] = useState<PhoneInvite[]>([]);
+  const [liveManagerTransfers, setLiveManagerTransfers] = useState<
+    ManagerTransfer[]
+  >([]);
   const [liveMonths, setLiveMonths] = useState<MonthDocument[]>([]);
   const [liveActiveMonthKey, setLiveActiveMonthKey] = useState<string>("");
   const [liveMealsByMember, setLiveMealsByMember] = useState<
@@ -194,7 +271,23 @@ export function MessWorkspaceProvider({
   const [liveDeposits, setLiveDeposits] = useState<DepositEntry[]>([]);
   const [liveLogs, setLiveLogs] = useState<AuditLogEntry[]>([]);
 
-  const [previewAsMember, setPreviewAsMember] = useState(false);
+  const [clockMs, setClockMs] = useState<number>(0);
+
+  useEffect(() => {
+    const t0 = setTimeout(() => setClockMs(Date.now()), 0);
+    const interval = setInterval(() => setClockMs(Date.now()), 60_000);
+    return () => {
+      clearTimeout(t0);
+      clearInterval(interval);
+    };
+  }, []);
+
+  const [previewOverride, setPreviewOverride] = useState<boolean | null>(null);
+  const syncedRefRoleKey = useRef<string | null>(null);
+  const prevRoleTrackingRef = useRef<{
+    messId: string | null;
+    role: UserRole;
+  }>({ messId: null, role: "member" });
 
   // Determine current effective activeMessId in live mode
   const resolvedMessId = activeMessId ?? messRefs[0]?.messId ?? null;
@@ -228,6 +321,8 @@ export function MessWorkspaceProvider({
         managerName: String(d.managerName ?? "Manager"),
         inviteCode: String(d.inviteCode ?? ""),
         inviteActive: Boolean(d.inviteActive ?? true),
+        lastTransferId:
+          typeof d.lastTransferId === "string" ? d.lastTransferId : null,
         createdAt: timestampToMillis(d.createdAt),
         updatedAt: timestampToMillis(d.updatedAt),
       });
@@ -294,6 +389,8 @@ export function MessWorkspaceProvider({
             year: Number(d.year ?? 2026),
             month: Number(d.month ?? 12),
             label: String(d.label ?? docSnap.id),
+            managerUid: String(d.managerUid ?? ""),
+            managerName: String(d.managerName ?? ""),
             utilityConfig: {
               gasBill: Number(util.gasBill ?? 0),
               khalaBill: Number(util.khalaBill ?? 0),
@@ -338,7 +435,7 @@ export function MessWorkspaceProvider({
   const hasLiveManagerInviteScope =
     hasLiveMessScope && Boolean(liveMess) && liveMess?.managerUid === user?.uid;
 
-  // Listen to emailInvites only if user is the live Manager
+  // Listen to emailInvites, phoneInvites & managerTransfers only if user is the live Manager
   useEffect(() => {
     if (!hasLiveManagerInviteScope || !resolvedMessId || !liveMess) {
       return;
@@ -346,7 +443,7 @@ export function MessWorkspaceProvider({
     const clients = getFirebaseClients();
     if (!clients) return;
 
-    const unsub = onSnapshot(
+    const unsubEmail = onSnapshot(
       collection(clients.db, "messes", resolvedMessId, "emailInvites"),
       (snap) => {
         setLiveEmailInvites(
@@ -363,7 +460,44 @@ export function MessWorkspaceProvider({
         );
       },
     );
-    return () => unsub();
+
+    const unsubPhone = onSnapshot(
+      collection(clients.db, "messes", resolvedMessId, "phoneInvites"),
+      (snap) => {
+        setLivePhoneInvites(
+          snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              phoneNumber: String(data.phoneNumber ?? d.id),
+              memberId: String(data.memberId ?? ""),
+              messId: String(data.messId ?? resolvedMessId),
+              messName: String(data.messName ?? liveMess.name),
+              createdAt: timestampToMillis(data.createdAt),
+            };
+          }),
+        );
+      },
+    );
+
+    const unsubTransfers = onSnapshot(
+      query(
+        collection(clients.db, "messes", resolvedMessId, "managerTransfers"),
+        orderBy("createdAt", "desc"),
+      ),
+      (snap) => {
+        setLiveManagerTransfers(
+          snap.docs.map((d) =>
+            mapManagerTransferDoc(d.id, d.data() as Record<string, unknown>),
+          ),
+        );
+      },
+    );
+
+    return () => {
+      unsubEmail();
+      unsubPhone();
+      unsubTransfers();
+    };
   }, [hasLiveManagerInviteScope, liveMess, resolvedMessId]);
 
   const hasLiveMonthScope = hasLiveMessScope && Boolean(liveActiveMonthKey);
@@ -411,6 +545,7 @@ export function MessWorkspaceProvider({
             day: Number(d.day ?? 1),
             dateIso: String(d.dateIso ?? ""),
             amount: Number(d.amount ?? 0),
+            kind: d.kind === "deduction" ? "deduction" : "expense",
             items: String(d.items ?? ""),
             shopperMemberId:
               typeof d.shopperMemberId === "string" ? d.shopperMemberId : null,
@@ -436,6 +571,7 @@ export function MessWorkspaceProvider({
             memberId: String(d.memberId ?? ""),
             installmentLabel: String(d.installmentLabel ?? "Deposit"),
             amount: Number(d.amount ?? 0),
+            kind: d.kind === "refund" ? "refund" : "deposit",
             day: Number(d.day ?? 1),
             note: String(d.note ?? ""),
             createdByUid: String(d.createdByUid ?? ""),
@@ -514,15 +650,55 @@ export function MessWorkspaceProvider({
       liveEmailInvites,
     ],
   );
-  const months = useMemo(
+  const phoneInvites = useMemo(
     () =>
       isDemoMode
-        ? demoState.months
-        : hasLiveMessScope
-          ? liveMonths
+        ? demoState.phoneInvites
+        : hasLiveManagerInviteScope
+          ? livePhoneInvites
           : [],
-    [demoState.months, hasLiveMessScope, isDemoMode, liveMonths],
+    [
+      demoState.phoneInvites,
+      hasLiveManagerInviteScope,
+      isDemoMode,
+      livePhoneInvites,
+    ],
   );
+  const managerTransfers = useMemo(
+    () =>
+      isDemoMode
+        ? demoState.managerTransfers
+        : hasLiveManagerInviteScope
+          ? liveManagerTransfers
+          : [],
+    [
+      demoState.managerTransfers,
+      hasLiveManagerInviteScope,
+      isDemoMode,
+      liveManagerTransfers,
+    ],
+  );
+  const months = useMemo(() => {
+    const raw = isDemoMode
+      ? demoState.months
+      : hasLiveMessScope
+        ? liveMonths
+        : [];
+    const fallbackUid = mess?.managerUid ?? "";
+    const fallbackName = mess?.managerName ?? "Manager";
+    return raw.map((m) => ({
+      ...m,
+      managerUid: m.managerUid || fallbackUid,
+      managerName: m.managerName || fallbackName,
+    }));
+  }, [
+    demoState.months,
+    hasLiveMessScope,
+    isDemoMode,
+    liveMonths,
+    mess?.managerName,
+    mess?.managerUid,
+  ]);
   const activeMonthKey = isDemoMode ? demoActiveMonthKey : liveActiveMonthKey;
 
   const activeMonth = useMemo(
@@ -530,24 +706,39 @@ export function MessWorkspaceProvider({
     [activeMonthKey, months],
   );
 
+  const demoActorUid =
+    demoActorRole === "manager" ? "demo-manager-uid" : "demo-member-uid";
+
   const myMembership = useMemo(() => {
     if (isDemoMode) {
-      const targetUid =
-        demoActorRole === "manager" ? "demo-manager-uid" : "demo-member-uid";
-      return memberships.find((m) => m.uid === targetUid) ?? memberships[0] ?? null;
+      return (
+        memberships.find((m) => m.uid === demoActorUid) ??
+        memberships[0] ??
+        null
+      );
     }
     if (!user) return null;
     return memberships.find((m) => m.uid === user.uid) ?? null;
-  }, [demoActorRole, isDemoMode, memberships, user]);
+  }, [demoActorUid, isDemoMode, memberships, user]);
 
   const realRole: UserRole = useMemo(() => {
-    if (isDemoMode) return demoActorRole;
-    if (!user || !mess) return "member";
-    if (mess.managerUid === user.uid || myMembership?.role === "manager") {
-      return "manager";
-    }
-    return "member";
-  }, [demoActorRole, isDemoMode, mess, myMembership?.role, user]);
+    const activeUid = isDemoMode ? demoActorUid : user?.uid ?? null;
+    return resolveEffectiveUserRole({
+      mess,
+      membership: myMembership,
+      uid: activeUid,
+    });
+  }, [demoActorUid, isDemoMode, mess, myMembership, user?.uid]);
+
+  const previewAsMember = useMemo(() => {
+    if (realRole !== "manager") return false;
+    if (previewOverride !== null) return previewOverride;
+    return !isDemoMode && authPortal === "member";
+  }, [authPortal, isDemoMode, previewOverride, realRole]);
+
+  const setPreviewAsMember = useCallback((val: boolean) => {
+    setPreviewOverride(val);
+  }, []);
 
   const effectivePreviewAsMember = realRole === "manager" && previewAsMember;
 
@@ -555,6 +746,98 @@ export function MessWorkspaceProvider({
     ? "member"
     : realRole;
   const isManagerEffective = effectiveRole === "manager";
+
+  const pendingTransfersForMe = useMemo(() => {
+    const notExpired = (expiresAt: number) =>
+      clockMs === 0 || expiresAt > clockMs;
+
+    if (isDemoMode) {
+      const demoIdentity =
+        demoActorUid === "demo-manager-uid"
+          ? {
+              uid: "demo-manager-uid",
+              displayName:
+                myMembership?.displayName ?? "Sadi",
+              email: "sadi@messledger.demo",
+              emailVerified: true,
+              phoneNumber: "+8801711111111",
+            }
+          : {
+              uid: "demo-member-uid",
+              displayName:
+                myMembership?.displayName ?? "Rafiq",
+              email: "rafiq@messledger.demo",
+              emailVerified: true,
+              phoneNumber: "+8801722222222",
+            };
+      return demoState.managerTransfers.filter(
+        (tr) =>
+          tr.status === "pending" &&
+          notExpired(tr.expiresAt) &&
+          isMatchingTransferRecipient(tr, demoIdentity),
+      );
+    }
+    return pendingManagerTransfers.filter(
+      (tr) => tr.status === "pending" && notExpired(tr.expiresAt),
+    );
+  }, [
+    clockMs,
+    demoActorUid,
+    demoState.managerTransfers,
+    isDemoMode,
+    myMembership?.displayName,
+    pendingManagerTransfers,
+  ]);
+
+  // Self-sync user's messRef role & notify if an active Manager gets demoted via handover
+  useEffect(() => {
+    if (isDemoMode || !user || !resolvedMessId || !liveMess || !myMembership) {
+      return;
+    }
+
+    const prev = prevRoleTrackingRef.current;
+    if (
+      prev.messId === resolvedMessId &&
+      prev.role === "manager" &&
+      realRole === "member"
+    ) {
+      pushToast({
+        variant: "info",
+        title: "Manager handover complete",
+        description: `${liveMess.managerName} is now the active Manager. Your access switched to Read-Only Member.`,
+      });
+    }
+    prevRoleTrackingRef.current = { messId: resolvedMessId, role: realRole };
+
+    const matchingRef = messRefs.find((r) => r.messId === resolvedMessId);
+    const syncKey = `${resolvedMessId}:${realRole}`;
+    if (
+      matchingRef &&
+      matchingRef.role !== realRole &&
+      syncedRefRoleKey.current !== syncKey
+    ) {
+      syncedRefRoleKey.current = syncKey;
+      const clients = getFirebaseClients();
+      if (clients) {
+        void fsSyncUserMessRefRole(clients.db, {
+          uid: user.uid,
+          messId: resolvedMessId,
+          role: realRole,
+        }).catch(() => {
+          syncedRefRoleKey.current = null;
+        });
+      }
+    }
+  }, [
+    isDemoMode,
+    liveMess,
+    messRefs,
+    myMembership,
+    pushToast,
+    realRole,
+    resolvedMessId,
+    user,
+  ]);
 
   const mealsByMember = useMemo(() => {
     if (isDemoMode) {
@@ -616,6 +899,7 @@ export function MessWorkspaceProvider({
       monthKey: string,
       action: AuditActionType,
       summary: string,
+      actorOverride?: { uid: string; name: string },
     ): Record<string, AuditLogEntry[]> => {
       const existing = prev.logsByMonth[monthKey] ?? [];
       const newEntry: AuditLogEntry = {
@@ -623,8 +907,8 @@ export function MessWorkspaceProvider({
         monthKey,
         action,
         summary,
-        actorUid: "demo-manager-uid",
-        actorName: "Sadi (Manager)",
+        actorUid: actorOverride?.uid ?? prev.mess.managerUid,
+        actorName: actorOverride?.name ?? prev.mess.managerName,
         createdAt: Date.now(),
       };
       return {
@@ -775,6 +1059,8 @@ export function MessWorkspaceProvider({
             year,
             month,
             label,
+            managerUid: prev.mess.managerUid,
+            managerName: prev.mess.managerName,
             utilityConfig: {
               ...DEFAULT_UTILITY,
               activeMemberIds: prev.members
@@ -972,73 +1258,194 @@ export function MessWorkspaceProvider({
     ],
   );
 
-  const addBazar = useCallback(
-    async (params: {
-      day: number;
-      amount: number;
-      items: string;
-      shopperMemberId: string | null;
-      shopperName: string;
-    }) => {
-      if (!assertManagerWrite() || !activeMonth || !mess) return;
+  const commitDeleteBazar = useCallback(
+    async (entry: BazarEntry) => {
+      if (!activeMonth || !mess) return;
       if (isDemoMode) {
-        setDemoState((prev) => {
-          const list = prev.bazarByMonth[activeMonth.monthKey] ?? [];
-          const newEntry: BazarEntry = {
-            id: `demo-bazar-${Date.now()}`,
-            monthKey: activeMonth.monthKey,
-            day: params.day,
-            dateIso: formatDateIso(activeMonth.year, activeMonth.month, params.day),
-            amount: Number(params.amount.toFixed(2)),
-            items: params.items.trim(),
-            shopperMemberId: params.shopperMemberId,
-            shopperName: params.shopperName.trim(),
-            createdByUid: "demo-manager-uid",
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          };
-          return {
-            ...prev,
-            bazarByMonth: {
-              ...prev.bazarByMonth,
-              [activeMonth.monthKey]: [newEntry, ...list],
-            },
-            logsByMonth: appendDemoLog(
-              prev,
-              activeMonth.monthKey,
-              "bazar_added",
-              `Added Bazar ${mess.currency}${params.amount.toFixed(2)} (Day ${params.day}): ${params.items.trim()}`,
-            ),
-          };
-        });
-        pushToast({ variant: "success", title: "Bazar expense logged" });
+        setDemoState((prev) => ({
+          ...prev,
+          bazarByMonth: {
+            ...prev.bazarByMonth,
+            [activeMonth.monthKey]: (
+              prev.bazarByMonth[activeMonth.monthKey] ?? []
+            ).filter((b) => b.id !== entry.id),
+          },
+          logsByMonth: appendDemoLog(
+            prev,
+            activeMonth.monthKey,
+            "bazar_deleted",
+            `Removed Day ${entry.day} ${entry.kind === "deduction" ? "Bazar Deduction" : "Bazar"} ${entry.kind === "deduction" ? "-" : ""}${mess.currency}${entry.amount.toFixed(2)} (${entry.items})`,
+          ),
+        }));
         return;
       }
 
       if (!user) return;
       const clients = getFirebaseClients();
       if (!clients) return;
-      await fsAddBazarEntry(clients.db, {
+      await fsDeleteBazarEntry(clients.db, {
         messId: mess.id,
         monthKey: activeMonth.monthKey,
-        year: activeMonth.year,
-        month: activeMonth.month,
-        ...params,
+        entryId: entry.id,
+        day: entry.day,
+        amount: entry.amount,
+        kind: entry.kind,
+        items: entry.items,
         currency: mess.currency,
         actorUid: user.uid,
         actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
       });
-      pushToast({ variant: "success", title: "Bazar expense logged" });
     },
     [
       activeMonth,
       appendDemoLog,
-      assertManagerWrite,
       isDemoMode,
       mess,
       myMembership?.displayName,
-      pushToast,
       user,
+    ],
+  );
+
+  const commitAddBazar = useCallback(
+    async (params: {
+      day: number;
+      amount: number;
+      kind?: BazarEntryKind;
+      items: string;
+      shopperMemberId: string | null;
+      shopperName: string;
+    }): Promise<BazarEntry | null> => {
+      if (!activeMonth || !mess) return null;
+      const entryKind: BazarEntryKind = params.kind ?? "expense";
+      const cleanAmount = Number(params.amount.toFixed(2));
+      const dateIso = formatDateIso(
+        activeMonth.year,
+        activeMonth.month,
+        params.day,
+      );
+
+      if (isDemoMode) {
+        const newId = `demo-bazar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const created: BazarEntry = {
+          id: newId,
+          monthKey: activeMonth.monthKey,
+          day: params.day,
+          dateIso,
+          amount: cleanAmount,
+          kind: entryKind,
+          items: params.items.trim(),
+          shopperMemberId: params.shopperMemberId,
+          shopperName: params.shopperName.trim(),
+          createdByUid: "demo-manager-uid",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        setDemoState((prev) => {
+          const list = prev.bazarByMonth[activeMonth.monthKey] ?? [];
+          return {
+            ...prev,
+            bazarByMonth: {
+              ...prev.bazarByMonth,
+              [activeMonth.monthKey]: [created, ...list],
+            },
+            logsByMonth: appendDemoLog(
+              prev,
+              activeMonth.monthKey,
+              entryKind === "deduction" ? "bazar_deducted" : "bazar_added",
+              entryKind === "deduction"
+                ? `Deducted ${mess.currency}${cleanAmount.toFixed(2)} from Day ${params.day} bazar (${params.items.trim()})`
+                : `Added Bazar ${mess.currency}${cleanAmount.toFixed(2)} (Day ${params.day}): ${params.items.trim()}`,
+            ),
+          };
+        });
+        return created;
+      }
+
+      if (!user) return null;
+      const clients = getFirebaseClients();
+      if (!clients) return null;
+      const createdId = await fsAddBazarEntry(clients.db, {
+        messId: mess.id,
+        monthKey: activeMonth.monthKey,
+        year: activeMonth.year,
+        month: activeMonth.month,
+        day: params.day,
+        amount: cleanAmount,
+        kind: entryKind,
+        items: params.items,
+        shopperMemberId: params.shopperMemberId,
+        shopperName: params.shopperName,
+        currency: mess.currency,
+        actorUid: user.uid,
+        actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
+      });
+
+      return {
+        id: createdId,
+        monthKey: activeMonth.monthKey,
+        day: params.day,
+        dateIso,
+        amount: cleanAmount,
+        kind: entryKind,
+        items: params.items.trim(),
+        shopperMemberId: params.shopperMemberId,
+        shopperName: params.shopperName.trim(),
+        createdByUid: user.uid,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+    },
+    [
+      activeMonth,
+      appendDemoLog,
+      isDemoMode,
+      mess,
+      myMembership?.displayName,
+      user,
+    ],
+  );
+
+  const addBazar = useCallback(
+    async (params: {
+      day: number;
+      amount: number;
+      kind?: BazarEntryKind;
+      items: string;
+      shopperMemberId: string | null;
+      shopperName: string;
+      skipUndoToast?: boolean;
+    }) => {
+      if (!assertManagerWrite() || !activeMonth || !mess) return;
+      const created = await commitAddBazar(params);
+      if (!created) return;
+
+      const isDeduction = created.kind === "deduction";
+      if (isDeduction && !params.skipUndoToast) {
+        pushToast({
+          variant: "info",
+          title: `Deducted ${mess.currency}${created.amount.toFixed(2)} from Bazar`,
+          description: `Day ${created.day}: ${created.items}`,
+          action: {
+            label: "Undo",
+            onClick: () => commitDeleteBazar(created),
+          },
+        });
+      } else if (!params.skipUndoToast) {
+        pushToast({
+          variant: "success",
+          title: isDeduction
+            ? "Bazar deduction logged"
+            : "Bazar expense logged",
+        });
+      }
+    },
+    [
+      activeMonth,
+      assertManagerWrite,
+      commitAddBazar,
+      commitDeleteBazar,
+      mess,
+      pushToast,
     ],
   );
 
@@ -1047,11 +1454,15 @@ export function MessWorkspaceProvider({
       entryId: string;
       day: number;
       amount: number;
+      kind?: BazarEntryKind;
       items: string;
       shopperMemberId: string | null;
       shopperName: string;
     }) => {
       if (!assertManagerWrite() || !activeMonth || !mess) return;
+      const entryKind: BazarEntryKind = params.kind ?? "expense";
+      const cleanAmount = Number(params.amount.toFixed(2));
+
       if (isDemoMode) {
         setDemoState((prev) => {
           const list = prev.bazarByMonth[activeMonth.monthKey] ?? [];
@@ -1069,7 +1480,8 @@ export function MessWorkspaceProvider({
                         activeMonth.month,
                         params.day,
                       ),
-                      amount: Number(params.amount.toFixed(2)),
+                      amount: cleanAmount,
+                      kind: entryKind,
                       items: params.items.trim(),
                       shopperMemberId: params.shopperMemberId,
                       shopperName: params.shopperName.trim(),
@@ -1082,7 +1494,7 @@ export function MessWorkspaceProvider({
               prev,
               activeMonth.monthKey,
               "bazar_updated",
-              `Updated Day ${params.day} Bazar to ${mess.currency}${params.amount.toFixed(2)}: ${params.items.trim()}`,
+              `Updated Day ${params.day} ${entryKind === "deduction" ? "Bazar Deduction" : "Bazar"} to ${entryKind === "deduction" ? "-" : ""}${mess.currency}${cleanAmount.toFixed(2)}: ${params.items.trim()}`,
             ),
           };
         });
@@ -1099,6 +1511,7 @@ export function MessWorkspaceProvider({
         year: activeMonth.year,
         month: activeMonth.month,
         ...params,
+        kind: entryKind,
         currency: mess.currency,
         actorUid: user.uid,
         actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
@@ -1118,137 +1531,47 @@ export function MessWorkspaceProvider({
   );
 
   const removeBazar = useCallback(
-    async (entry: BazarEntry) => {
+    async (entry: BazarEntry, options?: { skipUndoToast?: boolean }) => {
       if (!assertManagerWrite() || !activeMonth || !mess) return;
-      if (isDemoMode) {
-        setDemoState((prev) => ({
-          ...prev,
-          bazarByMonth: {
-            ...prev.bazarByMonth,
-            [activeMonth.monthKey]: (
-              prev.bazarByMonth[activeMonth.monthKey] ?? []
-            ).filter((b) => b.id !== entry.id),
-          },
-          logsByMonth: appendDemoLog(
-            prev,
-            activeMonth.monthKey,
-            "bazar_deleted",
-            `Removed Day ${entry.day} Bazar ${mess.currency}${entry.amount.toFixed(2)} (${entry.items})`,
-          ),
-        }));
-        pushToast({ variant: "info", title: "Bazar entry deleted" });
-        return;
-      }
+      await commitDeleteBazar(entry);
 
-      if (!user) return;
-      const clients = getFirebaseClients();
-      if (!clients) return;
-      await fsDeleteBazarEntry(clients.db, {
-        messId: mess.id,
-        monthKey: activeMonth.monthKey,
-        entryId: entry.id,
-        day: entry.day,
-        amount: entry.amount,
-        items: entry.items,
-        currency: mess.currency,
-        actorUid: user.uid,
-        actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
-      });
-      pushToast({ variant: "info", title: "Bazar entry deleted" });
-    },
-    [
-      activeMonth,
-      appendDemoLog,
-      assertManagerWrite,
-      isDemoMode,
-      mess,
-      myMembership?.displayName,
-      pushToast,
-      user,
-    ],
-  );
-
-  const addDeposit = useCallback(
-    async (params: {
-      memberId: string;
-      installmentLabel: string;
-      amount: number;
-      day: number;
-      note: string;
-    }) => {
-      if (!assertManagerWrite() || !activeMonth || !mess) return;
-      const memberName =
-        members.find((m) => m.id === params.memberId)?.displayName ?? "Member";
-
-      if (isDemoMode) {
-        setDemoState((prev) => {
-          const list = prev.depositsByMonth[activeMonth.monthKey] ?? [];
-          const created: DepositEntry = {
-            id: `demo-dep-${Date.now()}`,
-            monthKey: activeMonth.monthKey,
-            memberId: params.memberId,
-            installmentLabel: params.installmentLabel.trim(),
-            amount: Number(params.amount.toFixed(2)),
-            day: params.day,
-            note: params.note.trim(),
-            createdByUid: "demo-manager-uid",
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          };
-          return {
-            ...prev,
-            depositsByMonth: {
-              ...prev.depositsByMonth,
-              [activeMonth.monthKey]: [...list, created],
-            },
-            logsByMonth: appendDemoLog(
-              prev,
-              activeMonth.monthKey,
-              "deposit_added",
-              `Recorded ${params.installmentLabel} ${mess.currency}${params.amount.toFixed(2)} for ${memberName}`,
-            ),
-          };
-        });
+      if (!options?.skipUndoToast) {
         pushToast({
-          variant: "success",
-          title: `Deposit recorded for ${memberName}`,
+          variant: "info",
+          title:
+            entry.kind === "deduction"
+              ? "Bazar deduction deleted"
+              : "Bazar entry deleted",
+          description: `Day ${entry.day} • ${entry.items}`,
+          action: {
+            label: "Undo",
+            onClick: async () => {
+              await commitAddBazar({
+                day: entry.day,
+                amount: entry.amount,
+                kind: entry.kind,
+                items: entry.items,
+                shopperMemberId: entry.shopperMemberId,
+                shopperName: entry.shopperName,
+              });
+            },
+          },
         });
-        return;
       }
-
-      if (!user) return;
-      const clients = getFirebaseClients();
-      if (!clients) return;
-      await fsAddDepositEntry(clients.db, {
-        messId: mess.id,
-        monthKey: activeMonth.monthKey,
-        ...params,
-        memberName,
-        currency: mess.currency,
-        actorUid: user.uid,
-        actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
-      });
-      pushToast({
-        variant: "success",
-        title: `Deposit recorded for ${memberName}`,
-      });
     },
     [
       activeMonth,
-      appendDemoLog,
       assertManagerWrite,
-      isDemoMode,
-      members,
+      commitAddBazar,
+      commitDeleteBazar,
       mess,
-      myMembership?.displayName,
       pushToast,
-      user,
     ],
   );
 
-  const removeDeposit = useCallback(
+  const commitDeleteDeposit = useCallback(
     async (entry: DepositEntry) => {
-      if (!assertManagerWrite() || !activeMonth || !mess) return;
+      if (!activeMonth || !mess) return;
       const memberName =
         members.find((m) => m.id === entry.memberId)?.displayName ?? "Member";
 
@@ -1265,10 +1588,9 @@ export function MessWorkspaceProvider({
             prev,
             activeMonth.monthKey,
             "deposit_deleted",
-            `Deleted ${entry.installmentLabel} ${mess.currency}${entry.amount.toFixed(2)} for ${memberName}`,
+            `Deleted ${entry.installmentLabel} ${entry.kind === "refund" ? "-" : ""}${mess.currency}${entry.amount.toFixed(2)} for ${memberName}`,
           ),
         }));
-        pushToast({ variant: "info", title: "Deposit deleted" });
         return;
       }
 
@@ -1282,11 +1604,235 @@ export function MessWorkspaceProvider({
         memberName,
         installmentLabel: entry.installmentLabel,
         amount: entry.amount,
+        kind: entry.kind,
         currency: mess.currency,
         actorUid: user.uid,
         actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
       });
-      pushToast({ variant: "info", title: "Deposit deleted" });
+    },
+    [
+      activeMonth,
+      appendDemoLog,
+      isDemoMode,
+      members,
+      mess,
+      myMembership?.displayName,
+      user,
+    ],
+  );
+
+  const commitAddDeposit = useCallback(
+    async (params: {
+      memberId: string;
+      installmentLabel: string;
+      amount: number;
+      kind?: DepositEntryKind;
+      day: number;
+      note: string;
+    }): Promise<DepositEntry | null> => {
+      if (!activeMonth || !mess) return null;
+      const memberName =
+        members.find((m) => m.id === params.memberId)?.displayName ?? "Member";
+      const entryKind: DepositEntryKind = params.kind ?? "deposit";
+      const cleanAmount = Number(params.amount.toFixed(2));
+
+      if (isDemoMode) {
+        const created: DepositEntry = {
+          id: `demo-dep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          monthKey: activeMonth.monthKey,
+          memberId: params.memberId,
+          installmentLabel: params.installmentLabel.trim(),
+          amount: cleanAmount,
+          kind: entryKind,
+          day: params.day,
+          note: params.note.trim(),
+          createdByUid: "demo-manager-uid",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        setDemoState((prev) => {
+          const list = prev.depositsByMonth[activeMonth.monthKey] ?? [];
+          return {
+            ...prev,
+            depositsByMonth: {
+              ...prev.depositsByMonth,
+              [activeMonth.monthKey]: [...list, created],
+            },
+            logsByMonth: appendDemoLog(
+              prev,
+              activeMonth.monthKey,
+              entryKind === "refund" ? "deposit_refunded" : "deposit_added",
+              entryKind === "refund"
+                ? `Refunded/deducted ${mess.currency}${cleanAmount.toFixed(2)} from ${memberName}'s deposit (${params.installmentLabel.trim()})`
+                : `Recorded ${params.installmentLabel} ${mess.currency}${cleanAmount.toFixed(2)} for ${memberName}`,
+            ),
+          };
+        });
+        return created;
+      }
+
+      if (!user) return null;
+      const clients = getFirebaseClients();
+      if (!clients) return null;
+      const createdId = await fsAddDepositEntry(clients.db, {
+        messId: mess.id,
+        monthKey: activeMonth.monthKey,
+        memberId: params.memberId,
+        memberName,
+        installmentLabel: params.installmentLabel,
+        amount: cleanAmount,
+        kind: entryKind,
+        day: params.day,
+        note: params.note,
+        currency: mess.currency,
+        actorUid: user.uid,
+        actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
+      });
+
+      return {
+        id: createdId,
+        monthKey: activeMonth.monthKey,
+        memberId: params.memberId,
+        installmentLabel: params.installmentLabel.trim(),
+        amount: cleanAmount,
+        kind: entryKind,
+        day: params.day,
+        note: params.note.trim(),
+        createdByUid: user.uid,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+    },
+    [
+      activeMonth,
+      appendDemoLog,
+      isDemoMode,
+      members,
+      mess,
+      myMembership?.displayName,
+      user,
+    ],
+  );
+
+  const addDeposit = useCallback(
+    async (params: {
+      memberId: string;
+      installmentLabel: string;
+      amount: number;
+      kind?: DepositEntryKind;
+      day: number;
+      note: string;
+      skipUndoToast?: boolean;
+    }) => {
+      if (!assertManagerWrite() || !activeMonth || !mess) return;
+      const memberName =
+        members.find((m) => m.id === params.memberId)?.displayName ?? "Member";
+      const created = await commitAddDeposit(params);
+      if (!created) return;
+
+      const isRefund = created.kind === "refund";
+      if (isRefund && !params.skipUndoToast) {
+        pushToast({
+          variant: "info",
+          title: `Refunded ${mess.currency}${created.amount.toFixed(2)} from ${memberName}`,
+          description: created.installmentLabel,
+          action: {
+            label: "Undo",
+            onClick: () => commitDeleteDeposit(created),
+          },
+        });
+      } else if (!params.skipUndoToast) {
+        pushToast({
+          variant: "success",
+          title: `Deposit recorded for ${memberName}`,
+        });
+      }
+    },
+    [
+      activeMonth,
+      assertManagerWrite,
+      commitAddDeposit,
+      commitDeleteDeposit,
+      members,
+      mess,
+      pushToast,
+    ],
+  );
+
+  const editDeposit = useCallback(
+    async (params: {
+      depositId: string;
+      memberId: string;
+      installmentLabel: string;
+      amount: number;
+      kind?: DepositEntryKind;
+      day: number;
+      note: string;
+    }) => {
+      if (!assertManagerWrite() || !activeMonth || !mess) return;
+      const memberName =
+        members.find((m) => m.id === params.memberId)?.displayName ?? "Member";
+      const entryKind: DepositEntryKind = params.kind ?? "deposit";
+      const cleanAmount = Number(params.amount.toFixed(2));
+
+      if (isDemoMode) {
+        setDemoState((prev) => ({
+          ...prev,
+          depositsByMonth: {
+            ...prev.depositsByMonth,
+            [activeMonth.monthKey]: (
+              prev.depositsByMonth[activeMonth.monthKey] ?? []
+            ).map((d) =>
+              d.id === params.depositId
+                ? {
+                    ...d,
+                    memberId: params.memberId,
+                    installmentLabel: params.installmentLabel.trim(),
+                    amount: cleanAmount,
+                    kind: entryKind,
+                    day: params.day,
+                    note: params.note.trim(),
+                    updatedAt: Date.now(),
+                  }
+                : d,
+            ),
+          },
+          logsByMonth: appendDemoLog(
+            prev,
+            activeMonth.monthKey,
+            "deposit_updated",
+            `Updated ${memberName}'s ${params.installmentLabel.trim()} to ${entryKind === "refund" ? "-" : ""}${mess.currency}${cleanAmount.toFixed(2)}`,
+          ),
+        }));
+        pushToast({
+          variant: "success",
+          title: `Updated deposit for ${memberName}`,
+        });
+        return;
+      }
+
+      if (!user) return;
+      const clients = getFirebaseClients();
+      if (!clients) return;
+      await fsUpdateDepositEntry(clients.db, {
+        messId: mess.id,
+        monthKey: activeMonth.monthKey,
+        depositId: params.depositId,
+        memberId: params.memberId,
+        memberName,
+        installmentLabel: params.installmentLabel,
+        amount: cleanAmount,
+        kind: entryKind,
+        day: params.day,
+        note: params.note,
+        currency: mess.currency,
+        actorUid: user.uid,
+        actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
+      });
+      pushToast({
+        variant: "success",
+        title: `Updated deposit for ${memberName}`,
+      });
     },
     [
       activeMonth,
@@ -1298,6 +1844,46 @@ export function MessWorkspaceProvider({
       myMembership?.displayName,
       pushToast,
       user,
+    ],
+  );
+
+  const removeDeposit = useCallback(
+    async (entry: DepositEntry, options?: { skipUndoToast?: boolean }) => {
+      if (!assertManagerWrite() || !activeMonth || !mess) return;
+      const memberName =
+        members.find((m) => m.id === entry.memberId)?.displayName ?? "Member";
+      await commitDeleteDeposit(entry);
+
+      if (!options?.skipUndoToast) {
+        pushToast({
+          variant: "info",
+          title:
+            entry.kind === "refund" ? "Refund entry deleted" : "Deposit deleted",
+          description: `${memberName} • ${entry.installmentLabel}`,
+          action: {
+            label: "Undo",
+            onClick: async () => {
+              await commitAddDeposit({
+                memberId: entry.memberId,
+                installmentLabel: entry.installmentLabel,
+                amount: entry.amount,
+                kind: entry.kind,
+                day: entry.day,
+                note: entry.note,
+              });
+            },
+          },
+        });
+      }
+    },
+    [
+      activeMonth,
+      assertManagerWrite,
+      commitAddDeposit,
+      commitDeleteDeposit,
+      members,
+      mess,
+      pushToast,
     ],
   );
 
@@ -1354,9 +1940,17 @@ export function MessWorkspaceProvider({
   );
 
   const addMember = useCallback(
-    async (params: { displayName: string; emailInvite?: string }) => {
+    async (params: {
+      displayName: string;
+      emailInvite?: string;
+      phoneInvite?: string;
+    }) => {
       if (!assertManagerWrite() || !activeMonth || !mess) return;
       if (isDemoMode) {
+        const lowerEmail = params.emailInvite?.trim().toLowerCase() || "";
+        const normPhone = params.phoneInvite?.trim()
+          ? normalizePhoneNumber(params.phoneInvite)
+          : null;
         setDemoState((prev) => {
           const used = new Set(prev.members.map((m) => m.id));
           const base = slugifyMemberId(params.displayName);
@@ -1382,9 +1976,37 @@ export function MessWorkspaceProvider({
           }
           const currentMeals = prev.mealsByMonth[activeMonth.monthKey] ?? {};
 
+          const nextEmailInvites = lowerEmail
+            ? [
+                ...prev.emailInvites.filter((i) => i.email !== lowerEmail),
+                {
+                  email: lowerEmail,
+                  memberId,
+                  messId: prev.mess.id,
+                  messName: prev.mess.name,
+                  createdAt: Date.now(),
+                },
+              ]
+            : prev.emailInvites;
+
+          const nextPhoneInvites = normPhone
+            ? [
+                ...prev.phoneInvites.filter((i) => i.phoneNumber !== normPhone),
+                {
+                  phoneNumber: normPhone,
+                  memberId,
+                  messId: prev.mess.id,
+                  messName: prev.mess.name,
+                  createdAt: Date.now(),
+                },
+              ]
+            : prev.phoneInvites;
+
           return {
             ...prev,
             members: [...prev.members, newMember],
+            emailInvites: nextEmailInvites,
+            phoneInvites: nextPhoneInvites,
             mealsByMonth: {
               ...prev.mealsByMonth,
               [activeMonth.monthKey]: {
@@ -1418,6 +2040,7 @@ export function MessWorkspaceProvider({
         month: activeMonth.month,
         displayName: params.displayName,
         emailInvite: params.emailInvite,
+        phoneInvite: params.phoneInvite,
         existingMembers: members,
         actorUid: user.uid,
         actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
@@ -1535,6 +2158,404 @@ export function MessWorkspaceProvider({
       });
     },
     [assertManagerWrite, isDemoMode, mess, pushToast],
+  );
+
+  const sendMemberPhoneInvite = useCallback(
+    async (memberId: string, phoneNumber: string) => {
+      if (!assertManagerWrite() || !mess) return;
+      const normalized = normalizePhoneNumber(phoneNumber);
+      if (!normalized) {
+        pushToast({
+          variant: "error",
+          title: "Invalid phone number",
+          description:
+            "Use E.164 or local BD format (e.g. 01712345678 or +8801712345678).",
+        });
+        return;
+      }
+      if (isDemoMode) {
+        setDemoState((prev) => ({
+          ...prev,
+          phoneInvites: [
+            ...prev.phoneInvites.filter((i) => i.phoneNumber !== normalized),
+            {
+              phoneNumber: normalized,
+              memberId,
+              messId: mess.id,
+              messName: mess.name,
+              createdAt: Date.now(),
+            },
+          ],
+        }));
+        pushToast({
+          variant: "success",
+          title: "Phone pre-invite saved (Demo)",
+        });
+        return;
+      }
+      const clients = getFirebaseClients();
+      if (!clients) return;
+      await fsAssignPhoneInvite(clients.db, {
+        messId: mess.id,
+        messName: mess.name,
+        memberId,
+        phoneNumber: normalized,
+      });
+      pushToast({
+        variant: "success",
+        title: "Phone pre-invite saved",
+        description: `${normalized} will auto-link when signing in via Phone OTP.`,
+      });
+    },
+    [assertManagerWrite, isDemoMode, mess, pushToast],
+  );
+
+  const initiateTransfer = useCallback(
+    async (params: {
+      targetUid: string | null;
+      targetEmail: string | null;
+      targetPhone: string | null;
+      targetMemberId: string | null;
+      targetName: string;
+      targetMonthKey: string;
+    }): Promise<{ transferId: string; handoverCode: string } | null> => {
+      if (!assertManagerWrite() || !mess || !activeMonth) return null;
+
+      const actorUid = isDemoMode ? demoActorUid : user?.uid ?? "";
+      const check = canInitiateManagerTransfer({
+        mess,
+        actorUid,
+        targetUid: params.targetUid,
+        targetEmail: params.targetEmail,
+        targetPhone: params.targetPhone,
+        actorEmail: isDemoMode ? "sadi@messledger.demo" : user?.email ?? null,
+        actorPhone: isDemoMode
+          ? "+8801711111111"
+          : user?.phoneNumber ?? null,
+      });
+
+      if (!check.ok) {
+        pushToast({
+          variant: "error",
+          title: "Cannot initiate handover",
+          description: check.reason,
+        });
+        return null;
+      }
+
+      if (isDemoMode) {
+        const handoverCode = generateHandoverCode();
+        const transferId = `demo-tr-${Date.now()}`;
+        const normEmail = params.targetEmail
+          ? params.targetEmail.trim().toLowerCase()
+          : null;
+        const normPhone = params.targetPhone
+          ? normalizePhoneNumber(params.targetPhone)
+          : null;
+
+        const newTransfer: ManagerTransfer = {
+          id: transferId,
+          messId: mess.id,
+          messName: mess.name,
+          fromUid: actorUid,
+          fromName: myMembership?.displayName ?? mess.managerName,
+          targetUid: params.targetUid,
+          targetEmail: normEmail,
+          targetPhone: normPhone,
+          targetMemberId: params.targetMemberId,
+          targetName: params.targetName.trim(),
+          targetMonthKey: params.targetMonthKey,
+          handoverCode,
+          status: "pending",
+          acceptedByUid: null,
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+          acceptedAt: null,
+        };
+
+        setDemoState((prev) => ({
+          ...prev,
+          managerTransfers: [newTransfer, ...prev.managerTransfers],
+          logsByMonth: appendDemoLog(
+            prev,
+            activeMonth.monthKey,
+            "manager_transfer_initiated",
+            `Initiated Manager handover invite for ${params.targetName.trim()} (effective ${params.targetMonthKey})`,
+          ),
+        }));
+
+        pushToast({
+          variant: "success",
+          title: "Handover invite created (Demo)",
+          description: `Share code ${handoverCode} or switch Demo persona to accept.`,
+        });
+        return { transferId, handoverCode };
+      }
+
+      if (!user) return null;
+      const clients = getFirebaseClients();
+      if (!clients) return null;
+
+      const res = await fsInitiateManagerTransfer(clients.db, {
+        messId: mess.id,
+        messName: mess.name,
+        fromUid: user.uid,
+        fromName: myMembership?.displayName ?? mess.managerName,
+        targetUid: params.targetUid,
+        targetEmail: params.targetEmail,
+        targetPhone: params.targetPhone,
+        targetMemberId: params.targetMemberId,
+        targetName: params.targetName,
+        targetMonthKey: params.targetMonthKey,
+        currentMonthKey: activeMonth.monthKey,
+      });
+
+      pushToast({
+        variant: "success",
+        title: "Manager promotion invite sent",
+        description: `Share handover code ${res.handoverCode} with ${params.targetName.trim()}.`,
+      });
+      return res;
+    },
+    [
+      activeMonth,
+      appendDemoLog,
+      assertManagerWrite,
+      demoActorUid,
+      isDemoMode,
+      mess,
+      myMembership?.displayName,
+      pushToast,
+      user,
+    ],
+  );
+
+  const cancelTransfer = useCallback(
+    async (transfer: ManagerTransfer) => {
+      if (!assertManagerWrite() || !mess || !activeMonth) return;
+
+      if (isDemoMode) {
+        setDemoState((prev) => ({
+          ...prev,
+          managerTransfers: prev.managerTransfers.map((tr) =>
+            tr.id === transfer.id ? { ...tr, status: "cancelled" } : tr,
+          ),
+          logsByMonth: appendDemoLog(
+            prev,
+            activeMonth.monthKey,
+            "manager_transfer_cancelled",
+            `Cancelled pending Manager handover invite for ${transfer.targetName}`,
+          ),
+        }));
+        pushToast({
+          variant: "info",
+          title: "Handover invite cancelled",
+        });
+        return;
+      }
+
+      if (!user) return;
+      const clients = getFirebaseClients();
+      if (!clients) return;
+
+      await fsCancelManagerTransfer(clients.db, {
+        messId: mess.id,
+        transferId: transfer.id,
+        handoverCode: transfer.handoverCode,
+        targetName: transfer.targetName,
+        monthKey: activeMonth.monthKey,
+        actorUid: user.uid,
+        actorName: myMembership?.displayName ?? user.displayName ?? "Manager",
+      });
+      pushToast({
+        variant: "info",
+        title: "Handover invite cancelled",
+      });
+    },
+    [
+      activeMonth,
+      appendDemoLog,
+      assertManagerWrite,
+      isDemoMode,
+      mess,
+      myMembership?.displayName,
+      pushToast,
+      user,
+    ],
+  );
+
+  const acceptTransfer = useCallback(
+    async (
+      transfer: ManagerTransfer,
+      handoverCode?: string,
+    ): Promise<boolean> => {
+      if (isDemoMode) {
+        const actor =
+          demoActorUid === "demo-manager-uid"
+            ? {
+                uid: "demo-manager-uid",
+                displayName: myMembership?.displayName ?? "Sadi",
+                email: "sadi@messledger.demo",
+                emailVerified: true,
+                phoneNumber: "+8801711111111",
+              }
+            : {
+                uid: "demo-member-uid",
+                displayName: myMembership?.displayName ?? "Rafiq",
+                email: "rafiq@messledger.demo",
+                emailVerified: true,
+                phoneNumber: "+8801722222222",
+              };
+
+        try {
+          let nextMessName = transfer.messName;
+          setDemoState((prev) => {
+            const oldName = prev.mess.managerName;
+            const transition = applyManagerHandoverTransition({
+              mess: prev.mess,
+              memberships: prev.memberships,
+              months: prev.months,
+              transfers: prev.managerTransfers,
+              transferId: transfer.id,
+              actor,
+            });
+            nextMessName = transition.mess.name;
+            const logMonth = prev.months.some(
+              (m) => m.monthKey === transfer.targetMonthKey,
+            )
+              ? transfer.targetMonthKey
+              : activeMonth?.monthKey ?? transfer.targetMonthKey;
+
+            return {
+              ...prev,
+              mess: transition.mess,
+              memberships: transition.memberships,
+              months: transition.months,
+              managerTransfers: transition.transfers,
+              logsByMonth: appendDemoLog(
+                prev,
+                logMonth,
+                "manager_transferred",
+                `Manager role transferred from ${oldName} to ${transition.mess.managerName} (${transfer.targetMonthKey})`,
+                {
+                  uid: actor.uid,
+                  name: transition.mess.managerName,
+                },
+              ),
+            };
+          });
+          setPreviewOverride(false);
+          pushToast({
+            variant: "success",
+            title: `You are now Manager of ${nextMessName}`,
+            description:
+              "Previous Manager has been atomically demoted to Read-Only Member.",
+          });
+          return true;
+        } catch (err) {
+          pushToast({
+            variant: "error",
+            title: "Handover failed",
+            description: err instanceof Error ? err.message : "Could not accept invite.",
+          });
+          return false;
+        }
+      }
+
+      if (!user) return false;
+      const clients = getFirebaseClients();
+      if (!clients) return false;
+
+      try {
+        const res = await fsAcceptManagerTransfer(clients.db, {
+          messId: transfer.messId,
+          transferId: transfer.id,
+          handoverCode,
+          fallbackMonthKey:
+            mess?.id === transfer.messId ? activeMonth?.monthKey : undefined,
+          actor: {
+            uid: user.uid,
+            displayName:
+              user.displayName?.trim() ||
+              user.email?.split("@")[0] ||
+              transfer.targetName ||
+              "New Manager",
+            email: user.email,
+            emailVerified: user.emailVerified,
+            phoneNumber: user.phoneNumber,
+          },
+        });
+        await refreshPendingTransfers();
+        if (authPortal === "manager") {
+          setPreviewOverride(false);
+        }
+        pushToast({
+          variant: "success",
+          title: `Promoted to Manager of ${res.messName}`,
+          description:
+            "Previous Manager was atomically demoted to Read-Only Member.",
+        });
+        return true;
+      } catch (err) {
+        pushToast({
+          variant: "error",
+          title: "Handover failed",
+          description:
+            err instanceof Error ? err.message : "Could not accept promotion.",
+        });
+        return false;
+      }
+    },
+    [
+      activeMonth,
+      appendDemoLog,
+      authPortal,
+      demoActorUid,
+      isDemoMode,
+      mess,
+      myMembership?.displayName,
+      pushToast,
+      refreshPendingTransfers,
+      user,
+    ],
+  );
+
+  const acceptTransferByCode = useCallback(
+    async (handoverCode: string): Promise<boolean> => {
+      const clean = handoverCode.trim().toUpperCase();
+      if (!clean) return false;
+      if (isDemoMode) {
+        const found = demoState.managerTransfers.find(
+          (tr) =>
+            tr.handoverCode.toUpperCase() === clean && tr.status === "pending",
+        );
+        if (!found) {
+          pushToast({
+            variant: "error",
+            title: "Invalid handover code",
+            description: "No active Demo handover matches this code.",
+          });
+          return false;
+        }
+        return acceptTransfer(found, clean);
+      }
+
+      const clients = getFirebaseClients();
+      if (!clients || !user) return false;
+      try {
+        const found = await fsFindManagerTransferByCode(clients.db, clean);
+        return await acceptTransfer(found, clean);
+      } catch (err) {
+        pushToast({
+          variant: "error",
+          title: "Invalid handover code",
+          description:
+            err instanceof Error ? err.message : "Check the code with the Manager.",
+        });
+        return false;
+      }
+    },
+    [acceptTransfer, demoState.managerTransfers, isDemoMode, pushToast, user],
   );
 
   const saveMessSettings = useCallback(
@@ -1780,6 +2801,9 @@ export function MessWorkspaceProvider({
         setPreviewAsMember,
         members,
         emailInvites,
+        phoneInvites,
+        managerTransfers,
+        pendingTransfersForMe,
         months,
         activeMonth,
         activeMonthKey: activeMonth?.monthKey ?? "",
@@ -1799,11 +2823,17 @@ export function MessWorkspaceProvider({
         editBazar,
         removeBazar,
         addDeposit,
+        editDeposit,
         removeDeposit,
         saveUtilityConfig,
         addMember,
         toggleMemberStatus,
         sendMemberEmailInvite,
+        sendMemberPhoneInvite,
+        initiateTransfer,
+        cancelTransfer,
+        acceptTransfer,
+        acceptTransferByCode,
         saveMessSettings,
         importCsv,
         resetDemoData,

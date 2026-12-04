@@ -7,12 +7,24 @@ import {
   ChevronRight,
   ChevronUp,
   Minus,
+  Pencil,
   Plus,
   ShoppingBag,
+  Trash2,
   UserCheck,
 } from "lucide-react";
-import { Badge, Button, Card, MemberAvatar } from "@/components/ui/primitives";
-import { formatCurrency, formatSignedCurrency } from "@/lib/meal-math";
+import {
+  Badge,
+  Button,
+  Card,
+  DialogModal,
+  MemberAvatar,
+} from "@/components/ui/primitives";
+import {
+  formatCurrency,
+  formatSignedCurrency,
+  getSignedBazarAmount,
+} from "@/lib/meal-math";
 import { cn } from "@/lib/utils";
 import type {
   BazarEntry,
@@ -30,6 +42,9 @@ export function MobileMessView({
   onLinkSelfMember,
   onUpdateMealCell,
   onOpenAddBazar,
+  onOpenDeductBazar,
+  onOpenEditBazar,
+  onDeleteBazar,
 }: {
   ledger: ComputedMonthLedger;
   currency: CurrencySymbol;
@@ -45,6 +60,9 @@ export function MobileMessView({
     newValue: number;
   }) => Promise<void>;
   onOpenAddBazar: (day?: number) => void;
+  onOpenDeductBazar?: (day?: number) => void;
+  onOpenEditBazar?: (entry: BazarEntry) => void;
+  onDeleteBazar?: (entry: BazarEntry) => Promise<void>;
 }) {
   const today = new Date();
   const isCurrentMonth =
@@ -55,6 +73,8 @@ export function MobileMessView({
 
   const [selectedDay, setSelectedDay] = useState(defaultDay);
   const [expandedMemberId, setExpandedMemberId] = useState<string | null>(null);
+  const [confirmDeleteBazar, setConfirmDeleteBazar] =
+    useState<BazarEntry | null>(null);
 
   const clampedDay = Math.max(1, Math.min(selectedDay, ledger.daysInMonth));
 
@@ -320,13 +340,26 @@ export function MobileMessView({
             </h3>
           </div>
           {canEdit ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => onOpenAddBazar(clampedDay)}
-            >
-              + Log Bazar
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => onOpenAddBazar(clampedDay)}
+              >
+                <Plus className="h-3 w-3" />
+                Log Bazar
+              </Button>
+              {onOpenDeductBazar ? (
+                <Button
+                  size="sm"
+                  variant="outlineDanger"
+                  onClick={() => onOpenDeductBazar(clampedDay)}
+                >
+                  <Minus className="h-3 w-3" />
+                  Deduct
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
 
@@ -336,24 +369,74 @@ export function MobileMessView({
               No bazar logged on Day {clampedDay}.
             </p>
           ) : (
-            dayBazar.map((entry) => (
-              <div
-                key={entry.id}
-                className="flex items-start justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    {entry.items}
-                  </p>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    Shopper: {entry.shopperName} • {entry.dateIso}
-                  </p>
+            dayBazar.map((entry) => {
+              const isDeduction = entry.kind === "deduction";
+              return (
+                <div
+                  key={entry.id}
+                  className={cn(
+                    "flex items-start justify-between gap-2 rounded-xl border p-3",
+                    isDeduction
+                      ? "border-rose-200/80 bg-rose-50/50 dark:border-rose-900/50 dark:bg-rose-950/25"
+                      : "border-slate-200/80 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60",
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isDeduction ? (
+                        <Badge tone="rose" className="px-1.5 py-0 text-[10px]">
+                          Deduction
+                        </Badge>
+                      ) : null}
+                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {entry.items}
+                      </p>
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      Shopper: {entry.shopperName} • {entry.dateIso}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span
+                      className={cn(
+                        "text-sm font-bold tabular-nums",
+                        isDeduction
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-amber-700 dark:text-amber-400",
+                      )}
+                    >
+                      {formatCurrency(getSignedBazarAmount(entry), currency)}
+                    </span>
+
+                    {canEdit && (onOpenEditBazar || onDeleteBazar) ? (
+                      <div className="flex items-center gap-0.5">
+                        {onOpenEditBazar ? (
+                          <button
+                            type="button"
+                            aria-label={`Edit Day ${entry.day} bazar`}
+                            onClick={() => onOpenEditBazar(entry)}
+                            className="rounded-md p-1.5 text-slate-500 hover:bg-white hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        ) : null}
+                        {onDeleteBazar ? (
+                          <button
+                            type="button"
+                            aria-label={`Delete Day ${entry.day} bazar`}
+                            onClick={() => setConfirmDeleteBazar(entry)}
+                            className="rounded-md p-1.5 text-rose-500 hover:bg-rose-100/70 hover:text-rose-700 dark:hover:bg-rose-950/50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
-                <span className="shrink-0 text-sm font-bold tabular-nums text-amber-700 dark:text-amber-400">
-                  {formatCurrency(entry.amount, currency)}
-                </span>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </Card>
@@ -439,6 +522,51 @@ export function MobileMessView({
           })}
         </div>
       </Card>
+
+      <DialogModal
+        open={confirmDeleteBazar !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDeleteBazar(null);
+        }}
+        title="Delete Bazar Entry?"
+        description="This removes the entry and recalculates your live meal rate immediately."
+        maxWidth="max-w-sm"
+      >
+        {confirmDeleteBazar ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm dark:border-slate-800 dark:bg-slate-950">
+              <p className="font-semibold text-slate-900 dark:text-slate-100">
+                Day {confirmDeleteBazar.day} •{" "}
+                {formatCurrency(
+                  getSignedBazarAmount(confirmDeleteBazar),
+                  currency,
+                )}
+              </p>
+              <p className="mt-0.5 text-xs text-slate-500">
+                {confirmDeleteBazar.items} ({confirmDeleteBazar.shopperName})
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => setConfirmDeleteBazar(null)}
+              >
+                Keep
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  const target = confirmDeleteBazar;
+                  setConfirmDeleteBazar(null);
+                  if (onDeleteBazar) void onDeleteBazar(target);
+                }}
+              >
+                Delete
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </DialogModal>
     </div>
   );
 }

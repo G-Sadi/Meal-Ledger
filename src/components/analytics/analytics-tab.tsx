@@ -30,7 +30,7 @@ export function AnalyticsTab({
     // Show days that have meals or bazar so active early-month charts aren't mostly empty,
     // or all days when > 10 days are active
     const activeDays = ledger.dailyAggregates.filter(
-      (d) => d.mealTotal > 0 || d.bazarMinor > 0,
+      (d) => d.mealTotal > 0 || d.bazarMinor !== 0,
     );
     const source =
       activeDays.length > 0 && activeDays.length < 10

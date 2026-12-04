@@ -2,8 +2,10 @@
 
 import React, { useState } from "react";
 import {
+  ArrowRightLeft,
   BarChart3,
   CalendarPlus,
+  Crown,
   Download,
   Eye,
   EyeOff,
@@ -28,7 +30,10 @@ import {
   BazarLedgerTab,
 } from "@/components/bazar/bazar-ledger-tab";
 import { KpiBentoGrid } from "@/components/dashboard/kpi-bento-grid";
-import { DepositsBillsTab } from "@/components/deposits/deposits-bills-tab";
+import {
+  DepositFormDialog,
+  DepositsBillsTab,
+} from "@/components/deposits/deposits-bills-tab";
 import { MealMatrixTable } from "@/components/matrix/meal-matrix-table";
 import { MobileMessView } from "@/components/mobile/mobile-mess-view";
 import { CsvImportDialog } from "@/components/modals/csv-import-dialog";
@@ -47,7 +52,13 @@ import { useMessWorkspace } from "@/hooks/use-mess-workspace";
 import { exportMonthToCsv } from "@/lib/csv-exporter";
 import { CURRENCY_OPTIONS, createMessSchema, joinInviteSchema } from "@/lib/schemas";
 import { cn } from "@/lib/utils";
-import type { BazarEntry, CurrencySymbol } from "@/types/mess";
+import type {
+  BazarEntry,
+  BazarEntryKind,
+  CurrencySymbol,
+  DepositEntry,
+  DepositEntryKind,
+} from "@/types/mess";
 
 type DashboardTab =
   | "matrix"
@@ -72,13 +83,18 @@ export function MessDashboard() {
     loading,
     isDemoMode,
     mess,
+    memberships,
     members,
     emailInvites,
+    phoneInvites,
+    managerTransfers,
+    pendingTransfersForMe,
     months,
     activeMonth,
     activeMonthKey,
     setActiveMonthKey,
     bazarEntries,
+    depositEntries,
     logs,
     ledger,
     linkedMember,
@@ -96,11 +112,17 @@ export function MessDashboard() {
     editBazar,
     removeBazar,
     addDeposit,
+    editDeposit,
     removeDeposit,
     saveUtilityConfig,
     addMember,
     toggleMemberStatus,
     sendMemberEmailInvite,
+    sendMemberPhoneInvite,
+    initiateTransfer,
+    cancelTransfer,
+    acceptTransfer,
+    acceptTransferByCode,
     saveMessSettings,
     importCsv,
     resetDemoData,
@@ -113,12 +135,25 @@ export function MessDashboard() {
   const [bazarDialogOpen, setBazarDialogOpen] = useState(false);
   const [editingBazar, setEditingBazar] = useState<BazarEntry | null>(null);
   const [bazarDefaultDay, setBazarDefaultDay] = useState(1);
+  const [bazarDefaultKind, setBazarDefaultKind] =
+    useState<BazarEntryKind>("expense");
+
+  const [depositDialogOpen, setDepositDialogOpen] = useState(false);
+  const [editingDeposit, setEditingDeposit] = useState<DepositEntry | null>(
+    null,
+  );
+  const [depositDefaultMemberId, setDepositDefaultMemberId] = useState<
+    string | undefined
+  >(undefined);
+  const [depositDefaultKind, setDepositDefaultKind] =
+    useState<DepositEntryKind>("deposit");
 
   const [csvImportOpen, setCsvImportOpen] = useState(false);
   const [printOpen, setPrintOpen] = useState(false);
   const [newMonthOpen, setNewMonthOpen] = useState(false);
   const [newMonthYear, setNewMonthYear] = useState("2027");
   const [newMonthNum, setNewMonthNum] = useState("1");
+  const [rotateAfterCreate, setRotateAfterCreate] = useState(false);
 
   const [messModalOpen, setMessModalOpen] = useState(false);
   const [messModalTab, setMessModalTab] = useState<"create" | "join">("create");
@@ -138,7 +173,7 @@ export function MessDashboard() {
     );
   }
 
-  const openAddBazar = (day?: number) => {
+  const openAddBazar = (day?: number, kind: BazarEntryKind = "expense") => {
     setEditingBazar(null);
     const todayDay =
       new Date().getFullYear() === ledger.year &&
@@ -146,19 +181,44 @@ export function MessDashboard() {
         ? Math.min(new Date().getDate(), ledger.daysInMonth)
         : 1;
     setBazarDefaultDay(day ?? todayDay);
+    setBazarDefaultKind(kind);
     setBazarDialogOpen(true);
   };
 
   const openEditBazar = (entry: BazarEntry) => {
     setEditingBazar(entry);
     setBazarDefaultDay(entry.day);
+    setBazarDefaultKind(entry.kind ?? "expense");
     setBazarDialogOpen(true);
   };
+
+  const openAddDeposit = (
+    memberId?: string,
+    kind: DepositEntryKind = "deposit",
+  ) => {
+    setEditingDeposit(null);
+    setDepositDefaultMemberId(memberId);
+    setDepositDefaultKind(kind);
+    setDepositDialogOpen(true);
+  };
+
+  const openEditDeposit = (entry: DepositEntry) => {
+    setEditingDeposit(entry);
+    setDepositDefaultMemberId(entry.memberId);
+    setDepositDefaultKind(entry.kind ?? "deposit");
+    setDepositDialogOpen(true);
+  };
+
+  const sadiDemoRole =
+    memberships.find((m) => m.uid === "demo-manager-uid")?.role ?? "manager";
+  const rafiqDemoRole =
+    memberships.find((m) => m.uid === "demo-member-uid")?.role ?? "member";
 
   const handleExportCsv = () => {
     const csv = exportMonthToCsv({
       messName: mess.name,
       monthLabel: activeMonth.label,
+      monthManagerName: activeMonth.managerName,
       currency: mess.currency,
       ledger,
       bazarEntries,
@@ -182,6 +242,10 @@ export function MessDashboard() {
     }
     await createMonth(y, m);
     setNewMonthOpen(false);
+    if (rotateAfterCreate) {
+      setRotateAfterCreate(false);
+      setActiveTab("settings");
+    }
   };
 
   const handleCreateOrJoinMess = async (e: React.FormEvent) => {
@@ -288,7 +352,7 @@ export function MessDashboard() {
                       : "text-slate-600 dark:text-slate-300",
                   )}
                 >
-                  Manager (Sadi)
+                  Sadi ({sadiDemoRole === "manager" ? "Manager" : "Read-Only"})
                 </button>
                 <button
                   type="button"
@@ -300,7 +364,7 @@ export function MessDashboard() {
                       : "text-slate-600 dark:text-slate-300",
                   )}
                 >
-                  Member (Rafiq)
+                  Rafiq ({rafiqDemoRole === "manager" ? "Manager" : "Read-Only"})
                 </button>
               </div>
               {firebaseConfigured ? (
@@ -372,8 +436,8 @@ export function MessDashboard() {
 
             <div className="h-6 w-px bg-slate-200 dark:bg-slate-800 hidden sm:block" />
 
-            {/* Month Selector */}
-            <div className="flex items-center gap-1.5">
+            {/* Month Selector + Active Manager Attribution */}
+            <div className="flex flex-wrap items-center gap-1.5">
               <select
                 aria-label="Select month"
                 value={activeMonthKey}
@@ -386,6 +450,11 @@ export function MessDashboard() {
                   </option>
                 ))}
               </select>
+
+              <Badge tone="neutral" className="hidden h-7 gap-1 sm:inline-flex">
+                <Crown className="h-3 w-3 text-amber-500" />
+                Managed by: {activeMonth.managerName}
+              </Badge>
 
               {isManagerEffective ? (
                 <Button
@@ -451,7 +520,7 @@ export function MessDashboard() {
                 variant="ghost"
                 size="sm"
                 onClick={() => void signOut()}
-                title={`Signed in as ${user.email}`}
+                title={`Signed in as ${user.email || user.phoneNumber || user.displayName || "Account"}`}
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span className="hidden md:inline">Sign Out</span>
@@ -463,14 +532,50 @@ export function MessDashboard() {
 
       {/* Main Content Workspace */}
       <main className="mx-auto max-w-[1600px] space-y-5 px-4 py-5 sm:px-6">
+        {/* Pending Incoming Manager Promotion Banner */}
+        {pendingTransfersForMe.length > 0 ? (
+          <div className="no-print space-y-2">
+            {pendingTransfersForMe.map((tr) => (
+              <div
+                key={`${tr.messId}:${tr.id}`}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-300 bg-indigo-50/80 px-4 py-3 text-xs dark:border-indigo-800 dark:bg-indigo-950/40"
+              >
+                <div className="flex items-center gap-2.5 text-indigo-950 dark:text-indigo-100">
+                  <Crown className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                  <div>
+                    <strong>Manager Promotion Invite ({tr.messName}):</strong>{" "}
+                    {tr.fromName} nominated you as Manager for{" "}
+                    <span className="font-mono font-semibold">
+                      {tr.targetMonthKey}
+                    </span>
+                    . Accepting demotes the outgoing Manager to Read-Only.
+                  </div>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void acceptTransfer(tr)}
+                >
+                  <ArrowRightLeft className="h-3.5 w-3.5" />
+                  Accept Manager Role
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : null}
         {/* Top Bento KPIs */}
         <div className="no-print">
           <KpiBentoGrid
             ledger={ledger}
             currency={mess.currency}
             bazarCount={bazarEntries.length}
+            depositCount={depositEntries.length}
             canEdit={isManagerEffective}
-            onAddBazarClick={() => openAddBazar()}
+            onAddBazarClick={() => openAddBazar(undefined, "expense")}
+            onDeductBazarClick={() => openAddBazar(undefined, "deduction")}
+            onManageBazarEntries={() => setActiveTab("bazar")}
+            onAddDepositClick={() => openAddDeposit(undefined, "deposit")}
+            onDeductDepositClick={() => openAddDeposit(undefined, "refund")}
           />
         </div>
 
@@ -542,7 +647,10 @@ export function MessDashboard() {
                   linkedMemberId={linkedMember?.id ?? null}
                   onLinkSelfMember={linkSelfMember}
                   onUpdateMealCell={updateMealCell}
-                  onOpenAddBazar={openAddBazar}
+                  onOpenAddBazar={(day) => openAddBazar(day, "expense")}
+                  onOpenDeductBazar={(day) => openAddBazar(day, "deduction")}
+                  onOpenEditBazar={openEditBazar}
+                  onDeleteBazar={removeBazar}
                 />
               </div>
             ) : (
@@ -554,7 +662,7 @@ export function MessDashboard() {
                     canEdit={isManagerEffective}
                     linkedMemberId={linkedMember?.id ?? null}
                     onUpdateMealCell={updateMealCell}
-                    onQuickBazarDay={openAddBazar}
+                    onQuickBazarDay={(day) => openAddBazar(day, "expense")}
                   />
                 </div>
                 <div className="md:hidden">
@@ -566,7 +674,10 @@ export function MessDashboard() {
                     linkedMemberId={linkedMember?.id ?? null}
                     onLinkSelfMember={linkSelfMember}
                     onUpdateMealCell={updateMealCell}
-                    onOpenAddBazar={openAddBazar}
+                    onOpenAddBazar={(day) => openAddBazar(day, "expense")}
+                    onOpenDeductBazar={(day) => openAddBazar(day, "deduction")}
+                    onOpenEditBazar={openEditBazar}
+                    onDeleteBazar={removeBazar}
                   />
                 </div>
               </>
@@ -581,7 +692,8 @@ export function MessDashboard() {
               daysInMonth={ledger.daysInMonth}
               totalBazarCost={ledger.totalBazarCost}
               canEdit={isManagerEffective}
-              onOpenAdd={openAddBazar}
+              onOpenAdd={(day) => openAddBazar(day, "expense")}
+              onOpenDeduct={(day) => openAddBazar(day, "deduction")}
               onOpenEdit={openEditBazar}
               onDelete={removeBazar}
             />
@@ -594,7 +706,11 @@ export function MessDashboard() {
               utilityConfig={activeMonth.utilityConfig}
               currency={mess.currency}
               canEdit={isManagerEffective}
-              onAddDeposit={addDeposit}
+              onOpenAddDeposit={(memberId) => openAddDeposit(memberId, "deposit")}
+              onOpenDeductDeposit={(memberId) =>
+                openAddDeposit(memberId, "refund")
+              }
+              onOpenEditDeposit={openEditDeposit}
               onDeleteDeposit={removeDeposit}
               onSaveUtilityConfig={saveUtilityConfig}
             />
@@ -610,13 +726,24 @@ export function MessDashboard() {
             <MessSettingsTab
               mess={mess}
               members={members}
+              memberships={memberships}
               emailInvites={emailInvites}
+              phoneInvites={phoneInvites}
+              managerTransfers={managerTransfers}
+              pendingTransfersForMe={pendingTransfersForMe}
+              months={months}
+              activeMonthKey={activeMonthKey}
               canEdit={isManagerEffective}
               isDemoMode={isDemoMode}
               linkedMemberId={linkedMember?.id ?? null}
               onAddMember={addMember}
               onToggleMemberStatus={toggleMemberStatus}
               onSendEmailInvite={sendMemberEmailInvite}
+              onSendPhoneInvite={sendMemberPhoneInvite}
+              onInitiateTransfer={initiateTransfer}
+              onCancelTransfer={cancelTransfer}
+              onAcceptTransfer={acceptTransfer}
+              onAcceptTransferByCode={acceptTransferByCode}
               onSaveMessSettings={saveMessSettings}
               onLinkSelfMember={linkSelfMember}
               onResetDemoData={resetDemoData}
@@ -631,14 +758,19 @@ export function MessDashboard() {
         onOpenChange={setBazarDialogOpen}
         daysInMonth={ledger.daysInMonth}
         members={members}
+        currency={mess.currency}
         initialEntry={editingBazar}
         defaultDay={bazarDefaultDay}
+        defaultKind={bazarDefaultKind}
+        totalBazarCost={ledger.totalBazarCost}
+        onManageEntries={() => setActiveTab("bazar")}
         onSubmit={async (payload) => {
           if (payload.entryId) {
             await editBazar({
               entryId: payload.entryId,
               day: payload.day,
               amount: payload.amount,
+              kind: payload.kind,
               items: payload.items,
               shopperMemberId: payload.shopperMemberId,
               shopperName: payload.shopperName,
@@ -647,9 +779,42 @@ export function MessDashboard() {
             await addBazar({
               day: payload.day,
               amount: payload.amount,
+              kind: payload.kind,
               items: payload.items,
               shopperMemberId: payload.shopperMemberId,
               shopperName: payload.shopperName,
+            });
+          }
+        }}
+      />
+
+      <DepositFormDialog
+        open={depositDialogOpen}
+        onOpenChange={setDepositDialogOpen}
+        ledger={ledger}
+        currency={mess.currency}
+        initialEntry={editingDeposit}
+        defaultMemberId={depositDefaultMemberId}
+        defaultKind={depositDefaultKind}
+        onSubmit={async (payload) => {
+          if (payload.depositId) {
+            await editDeposit({
+              depositId: payload.depositId,
+              memberId: payload.memberId,
+              installmentLabel: payload.installmentLabel,
+              amount: payload.amount,
+              kind: payload.kind,
+              day: payload.day,
+              note: payload.note,
+            });
+          } else {
+            await addDeposit({
+              memberId: payload.memberId,
+              installmentLabel: payload.installmentLabel,
+              amount: payload.amount,
+              kind: payload.kind,
+              day: payload.day,
+              note: payload.note,
             });
           }
         }}
@@ -670,6 +835,7 @@ export function MessDashboard() {
         onOpenChange={setPrintOpen}
         messName={mess.name}
         monthLabel={activeMonth.label}
+        monthManagerName={activeMonth.managerName}
         currency={mess.currency}
         ledger={ledger}
         bazarEntries={bazarEntries}
@@ -726,6 +892,18 @@ export function MessDashboard() {
               />
             </div>
           </div>
+          <label className="flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={rotateAfterCreate}
+              onChange={(e) => setRotateAfterCreate(e.target.checked)}
+              className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <span>
+              <strong>Nominate a new Manager?</strong> Open the Manager
+              Handover panel immediately after initializing this month.
+            </span>
+          </label>
           <div className="flex justify-end gap-2">
             <Button
               type="button"

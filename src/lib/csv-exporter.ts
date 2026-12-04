@@ -1,3 +1,4 @@
+import { getSignedBazarAmount, getSignedDepositAmount } from "@/lib/meal-math";
 import type {
   BazarEntry,
   ComputedMonthLedger,
@@ -16,13 +17,21 @@ function csvCell(value: string | number): string {
 export function exportMonthToCsv(params: {
   messName: string;
   monthLabel: string;
+  monthManagerName?: string;
   currency: CurrencySymbol;
   ledger: ComputedMonthLedger;
   bazarEntries: BazarEntry[];
   utilityConfig: UtilityConfig;
 }): string {
-  const { messName, monthLabel, currency, ledger, bazarEntries, utilityConfig } =
-    params;
+  const {
+    messName,
+    monthLabel,
+    monthManagerName,
+    currency,
+    ledger,
+    bazarEntries,
+    utilityConfig,
+  } = params;
 
   const days = Array.from({ length: ledger.daysInMonth }, (_, i) => i + 1);
   const maxDeposits = Math.max(
@@ -56,7 +65,12 @@ export function exportMonthToCsv(params: {
   ];
 
   const lines: string[] = [
-    [messName, monthLabel, `Live Meal Rate: ${currency}${ledger.mealRate.toFixed(2)}`]
+    [
+      messName,
+      monthLabel,
+      ...(monthManagerName ? [`Managed by: ${monthManagerName}`] : []),
+      `Live Meal Rate: ${currency}${ledger.mealRate.toFixed(2)}`,
+    ]
       .map(csvCell)
       .join(","),
     header.map(csvCell).join(","),
@@ -67,7 +81,7 @@ export function exportMonthToCsv(params: {
     const dinnerCells = days.map((d) => row.days[String(d)]?.d ?? 0);
     const depCells = Array.from({ length: maxDeposits }, (_, idx) => {
       const dep = row.deposits[idx];
-      return dep ? dep.amount.toFixed(2) : "";
+      return dep ? getSignedDepositAmount(dep).toFixed(2) : "";
     });
 
     lines.push(
@@ -169,12 +183,32 @@ export function exportMonthToCsv(params: {
   );
 
   lines.push("");
-  lines.push(["Daily Bazar Ledger", "Date", "Shopper", "Items / Notes", `Amount (${currency})`].map(csvCell).join(","));
+  lines.push(
+    [
+      "Daily Bazar Ledger",
+      "Date",
+      "Shopper",
+      "Type",
+      "Items / Notes",
+      `Amount (${currency})`,
+    ]
+      .map(csvCell)
+      .join(","),
+  );
 
-  const sortedBazar = [...bazarEntries].sort((a, b) => a.day - b.day || a.createdAt - b.createdAt);
+  const sortedBazar = [...bazarEntries].sort(
+    (a, b) => a.day - b.day || a.createdAt - b.createdAt,
+  );
   for (const bazar of sortedBazar) {
     lines.push(
-      [`Day ${bazar.day}`, bazar.dateIso, bazar.shopperName, bazar.items, bazar.amount.toFixed(2)]
+      [
+        `Day ${bazar.day}`,
+        bazar.dateIso,
+        bazar.shopperName,
+        bazar.kind === "deduction" ? "Deduction" : "Expense",
+        bazar.items,
+        getSignedBazarAmount(bazar).toFixed(2),
+      ]
         .map(csvCell)
         .join(","),
     );

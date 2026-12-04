@@ -5,33 +5,73 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  RecaptchaVerifier,
   signInWithEmailAndPassword,
+  signInWithPhoneNumber,
   signInWithPopup,
   signOut as firebaseSignOut,
   updateProfile,
+  type ConfirmationResult,
   type User,
 } from "firebase/auth";
 import { collection, doc, onSnapshot } from "firebase/firestore";
 import { getFirebaseClients, isFirebaseConfigured } from "@/lib/firebase";
 import {
   findPendingEmailInvites,
+  findPendingManagerTransfers,
+  findPendingPhoneInvites,
   joinMessByEmailInvite,
+  joinMessByPhoneInvite,
   timestampToMillis,
   upsertUserProfile,
 } from "@/lib/firestore-service";
-import type { EmailInvite, UserMessRef } from "@/types/mess";
+import { normalizePhoneNumber } from "@/lib/phone";
+import type {
+  AuthPortalMode,
+  EmailInvite,
+  ManagerTransfer,
+  PhoneInvite,
+  UserMessRef,
+} from "@/types/mess";
 
 export type AppMode = "loading" | "auth" | "live" | "demo";
+
+const PORTAL_STORAGE_KEY = "messledger_auth_portal";
+const portalListeners = new Set<() => void>();
+
+function subscribeAuthPortal(listener: () => void): () => void {
+  portalListeners.add(listener);
+  return () => {
+    portalListeners.delete(listener);
+  };
+}
+
+function getStoredAuthPortal(): AuthPortalMode {
+  if (typeof window === "undefined") return "manager";
+  const val = window.sessionStorage.getItem(PORTAL_STORAGE_KEY);
+  return val === "member" ? "member" : "manager";
+}
+
+function writeStoredAuthPortal(next: AuthPortalMode) {
+  if (typeof window !== "undefined") {
+    window.sessionStorage.setItem(PORTAL_STORAGE_KEY, next);
+  }
+  portalListeners.forEach((l) => l());
+}
 
 interface AuthContextValue {
   mode: AppMode;
   firebaseConfigured: boolean;
   user: User | null;
+  authPortal: AuthPortalMode;
+  setAuthPortal: (portal: AuthPortalMode) => void;
   demoActorRole: "manager" | "member";
   setDemoActorRole: (role: "manager" | "member") => void;
   enterDemoMode: () => void;
@@ -39,6 +79,17 @@ interface AuthContextValue {
   messRefs: UserMessRef[];
   activeMessId: string | null;
   pendingEmailInvites: EmailInvite[];
+  pendingPhoneInvites: PhoneInvite[];
+  pendingManagerTransfers: ManagerTransfer[];
+  refreshPendingTransfers: () => Promise<void>;
+  phoneOtpPending: boolean;
+  pendingPhoneE164: string | null;
+  sendPhoneOtp: (
+    rawPhone: string,
+    recaptchaContainerId?: string,
+  ) => Promise<boolean>;
+  verifyPhoneOtp: (code: string, fullName?: string) => Promise<boolean>;
+  resetPhoneAuth: () => void;
   authError: string | null;
   clearAuthError: () => void;
   signInWithGoogle: () => Promise<void>;
@@ -49,6 +100,7 @@ interface AuthContextValue {
     password: string,
   ) => Promise<void>;
   acceptEmailInvite: (invite: EmailInvite) => Promise<void>;
+  acceptPhoneInvite: (invite: PhoneInvite) => Promise<void>;
   signOut: () => Promise<void>;
 }
 
@@ -73,6 +125,22 @@ function formatFirebaseAuthError(error: unknown): string {
       return "An account with this email already exists. Try signing in instead.";
     case "auth/weak-password":
       return "Password must be at least 6 characters.";
+    case "auth/invalid-phone-number":
+    case "auth/missing-phone-number":
+      return "Enter a valid phone number in international format (e.g. +8801712345678).";
+    case "auth/invalid-verification-code":
+      return "The 6-digit OTP verification code is incorrect. Please check and try again.";
+    case "auth/code-expired":
+    case "auth/session-expired":
+      return "Your OTP verification code expired. Request a new code.";
+    case "auth/too-many-requests":
+      return "Too many SMS verification attempts. Please wait a few minutes and try again.";
+    case "auth/quota-exceeded":
+      return "SMS quota reached on this Firebase project. Try Firebase Console test numbers or Email login.";
+    case "auth/captcha-check-failed":
+      return "reCAPTCHA verification failed. Refresh the page and try again.";
+    case "auth/operation-not-allowed":
+      return "Phone sign-in is not enabled in Firebase Console → Authentication → Sign-in method.";
     default:
       return error instanceof Error
         ? error.message
@@ -85,6 +153,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(!firebaseConfigured);
   const [isDemo, setIsDemo] = useState(!firebaseConfigured);
+  const authPortal = useSyncExternalStore(
+    subscribeAuthPortal,
+    getStoredAuthPortal,
+    () => "manager" as AuthPortalMode,
+  );
+  const setAuthPortal = useCallback((portal: AuthPortalMode) => {
+    writeStoredAuthPortal(portal);
+  }, []);
   const [demoActorRole, setDemoActorRole] = useState<"manager" | "member">(
     "manager",
   );
@@ -93,7 +169,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [pendingEmailInvites, setPendingEmailInvites] = useState<EmailInvite[]>(
     [],
   );
+  const [pendingPhoneInvites, setPendingPhoneInvites] = useState<PhoneInvite[]>(
+    [],
+  );
+  const [pendingManagerTransfers, setPendingManagerTransfers] = useState<
+    ManagerTransfer[]
+  >([]);
+  const [phoneOtpPending, setPhoneOtpPending] = useState(false);
+  const [pendingPhoneE164, setPendingPhoneE164] = useState<string | null>(null);
+  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
+  const confirmationRef = useRef<ConfirmationResult | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  const clearRecaptcha = useCallback(() => {
+    if (recaptchaRef.current) {
+      try {
+        recaptchaRef.current.clear();
+      } catch {
+        // Ignore already-disposed reCAPTCHA instances
+      }
+      recaptchaRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearRecaptcha();
+    };
+  }, [clearRecaptcha]);
 
   useEffect(() => {
     const clients = getFirebaseClients();
@@ -109,6 +212,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         void upsertUserProfile(clients.db, {
           uid: firebaseUser.uid,
           email: firebaseUser.email,
+          phoneNumber: firebaseUser.phoneNumber,
           displayName: firebaseUser.displayName,
           photoURL: firebaseUser.photoURL,
         });
@@ -119,10 +223,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         } else {
           setPendingEmailInvites([]);
         }
+        if (firebaseUser.phoneNumber) {
+          void findPendingPhoneInvites(clients.db, firebaseUser.phoneNumber)
+            .then(setPendingPhoneInvites)
+            .catch(() => setPendingPhoneInvites([]));
+        } else {
+          setPendingPhoneInvites([]);
+        }
+        void findPendingManagerTransfers(clients.db, {
+          uid: firebaseUser.uid,
+          email: firebaseUser.email,
+          emailVerified: firebaseUser.emailVerified,
+          phoneNumber: firebaseUser.phoneNumber,
+        })
+          .then(setPendingManagerTransfers)
+          .catch(() => setPendingManagerTransfers([]));
       } else {
         setMessRefs([]);
         setActiveMessId(null);
         setPendingEmailInvites([]);
+        setPendingPhoneInvites([]);
+        setPendingManagerTransfers([]);
       }
     });
 
@@ -232,6 +353,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await upsertUserProfile(clients.db, {
           uid: cred.user.uid,
           email: cred.user.email,
+          phoneNumber: cred.user.phoneNumber,
           displayName: name.trim() || cred.user.email,
           photoURL: cred.user.photoURL,
         });
@@ -241,6 +363,123 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     [],
   );
+
+  const sendPhoneOtp = useCallback(
+    async (
+      rawPhone: string,
+      recaptchaContainerId = "recaptcha-container",
+    ): Promise<boolean> => {
+      const clients = getFirebaseClients();
+      if (!clients) {
+        setAuthError("Firebase environment keys are not configured yet.");
+        return false;
+      }
+      const normalized = normalizePhoneNumber(rawPhone);
+      if (!normalized) {
+        setAuthError(
+          "Enter a valid phone number (e.g. 01712345678 or +8801712345678).",
+        );
+        return false;
+      }
+
+      setAuthError(null);
+      clearRecaptcha();
+      try {
+        const verifier = new RecaptchaVerifier(
+          clients.auth,
+          recaptchaContainerId,
+          { size: "invisible" },
+        );
+        recaptchaRef.current = verifier;
+        const result = await signInWithPhoneNumber(
+          clients.auth,
+          normalized,
+          verifier,
+        );
+        confirmationRef.current = result;
+        setPendingPhoneE164(normalized);
+        setPhoneOtpPending(true);
+        return true;
+      } catch (err) {
+        clearRecaptcha();
+        setAuthError(formatFirebaseAuthError(err));
+        return false;
+      }
+    },
+    [clearRecaptcha],
+  );
+
+  const verifyPhoneOtp = useCallback(
+    async (code: string, fullName?: string): Promise<boolean> => {
+      const clients = getFirebaseClients();
+      if (!clients) {
+        setAuthError("Firebase environment keys are not configured yet.");
+        return false;
+      }
+      const confirmation = confirmationRef.current;
+      if (!confirmation) {
+        setAuthError("Request an OTP code first before verifying.");
+        return false;
+      }
+      const cleanCode = code.trim();
+      if (!/^\d{6}$/.test(cleanCode)) {
+        setAuthError("Enter the 6-digit numeric OTP verification code.");
+        return false;
+      }
+
+      setAuthError(null);
+      try {
+        const cred = await confirmation.confirm(cleanCode);
+        const trimmedName = fullName?.trim();
+        if (trimmedName) {
+          await updateProfile(cred.user, { displayName: trimmedName });
+        }
+        await upsertUserProfile(clients.db, {
+          uid: cred.user.uid,
+          email: cred.user.email,
+          phoneNumber: cred.user.phoneNumber ?? pendingPhoneE164,
+          displayName: trimmedName || cred.user.displayName,
+          photoURL: cred.user.photoURL,
+        });
+        confirmationRef.current = null;
+        clearRecaptcha();
+        setPendingPhoneE164(null);
+        setPhoneOtpPending(false);
+        return true;
+      } catch (err) {
+        setAuthError(formatFirebaseAuthError(err));
+        return false;
+      }
+    },
+    [clearRecaptcha, pendingPhoneE164],
+  );
+
+  const resetPhoneAuth = useCallback(() => {
+    confirmationRef.current = null;
+    clearRecaptcha();
+    setPendingPhoneE164(null);
+    setPhoneOtpPending(false);
+    setAuthError(null);
+  }, [clearRecaptcha]);
+
+  const refreshPendingTransfers = useCallback(async () => {
+    const clients = getFirebaseClients();
+    if (!clients || !user) {
+      setPendingManagerTransfers([]);
+      return;
+    }
+    try {
+      const list = await findPendingManagerTransfers(clients.db, {
+        uid: user.uid,
+        email: user.email,
+        emailVerified: user.emailVerified,
+        phoneNumber: user.phoneNumber,
+      });
+      setPendingManagerTransfers(list);
+    } catch {
+      setPendingManagerTransfers([]);
+    }
+  }, [user]);
 
   const acceptEmailInvite = useCallback(
     async (invite: EmailInvite) => {
@@ -259,13 +498,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [user],
   );
 
+  const acceptPhoneInvite = useCallback(
+    async (invite: PhoneInvite) => {
+      const clients = getFirebaseClients();
+      if (!clients || !user) return;
+      await joinMessByPhoneInvite(clients.db, {
+        uid: user.uid,
+        displayName:
+          user.displayName || user.email?.split("@")[0] || "Mess Member",
+        invite,
+      });
+      setPendingPhoneInvites((prev) =>
+        prev.filter((item) => item.messId !== invite.messId),
+      );
+    },
+    [user],
+  );
+
   const signOut = useCallback(async () => {
     const clients = getFirebaseClients();
+    confirmationRef.current = null;
+    clearRecaptcha();
+    setPendingPhoneE164(null);
+    setPhoneOtpPending(false);
     if (clients && user) {
       await firebaseSignOut(clients.auth);
     }
     setIsDemo(false);
-  }, [user]);
+  }, [clearRecaptcha, user]);
 
   const mode: AppMode = !authReady
     ? "loading"
@@ -281,6 +541,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         mode,
         firebaseConfigured,
         user,
+        authPortal,
+        setAuthPortal,
         demoActorRole,
         setDemoActorRole,
         enterDemoMode,
@@ -288,12 +550,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         messRefs,
         activeMessId,
         pendingEmailInvites,
+        pendingPhoneInvites,
+        pendingManagerTransfers,
+        refreshPendingTransfers,
+        phoneOtpPending,
+        pendingPhoneE164,
+        sendPhoneOtp,
+        verifyPhoneOtp,
+        resetPhoneAuth,
         authError,
         clearAuthError,
         signInWithGoogle,
         signInWithEmail,
         signUpWithEmail,
         acceptEmailInvite,
+        acceptPhoneInvite,
         signOut,
       }}
     >

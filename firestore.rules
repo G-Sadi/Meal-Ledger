@@ -15,6 +15,7 @@ service cloud.firestore {
     // Fields:
     //   - uid: string (required, immutable, == uid, 1..128 chars)
     //   - email: string | null (required, lowercase valid email <= 254 chars or null)
+    //   - phoneNumber: string | null (optional for legacy docs, valid E.164 ^\+[1-9][0-9]{6,14}$ or null)
     //   - displayName: string (required, 1..100 chars)
     //   - photoURL: string | null (required, valid http(s) URL <= 2048 chars or "" or null)
     //   - activeMessId: string | null (required, 1..128 chars or null)
@@ -35,30 +36,42 @@ service cloud.firestore {
     //   - code: string (required, immutable, == code, ^[A-Z0-9-]{6,16}$)
     //   - messId: string (required, immutable, 1..128 chars)
     //   - messName: string (required, 1..100 chars)
-    //   - managerUid: string (required, immutable, == request.auth.uid)
+    //   - managerUid: string (required, == request.auth.uid; immutable except during atomic handover)
     //   - active: bool (required)
     //   - createdAt: timestamp (required, == request.time on create; unchanged or request.time on merge-upsert)
+    //
+    // Collection: managerTransferCodes
+    // Document ID: {code} (6..16 chars matching ^[A-Z0-9-]{6,16}$, e.g. HM-XXXXXX)
+    // Fields (NO PII):
+    //   - code: string (required, immutable, == code, ^[A-Z0-9-]{6,16}$)
+    //   - messId: string (required, immutable, 1..128 chars)
+    //   - transferId: string (required, immutable, 1..128 chars)
+    //   - messName: string (required, immutable, 1..100 chars)
+    //   - targetMonthKey: string (required, immutable, YYYY-MM)
+    //   - active: bool (required, true on create, one-time transition true -> false)
+    //   - createdAt: timestamp (required, immutable, == request.time on create)
     //
     // Collection: messes
     // Document ID: {messId}
     // Fields:
     //   - name: string (required, 1..100 chars)
     //   - currency: string (required, '৳' | '$' | '₹' | '€' | '£')
-    //   - managerUid: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+    //   - managerUid: string (required, == request.auth.uid on create; immutable except atomic handover)
     //   - managerName: string (required, 1..100 chars)
     //   - inviteCode: string (required, ^[A-Z0-9-]{6,16}$)
     //   - inviteActive: bool (required)
+    //   - lastTransferId: string | null (optional for legacy docs, 1..128 chars or null)
     //   - createdAt: timestamp (required, immutable, == request.time on create)
     //   - updatedAt: timestamp (required, == request.time)
     //
     // Collection: messes/{messId}/memberships
     // Document ID: {uid} (Firebase Auth UID)
-    // Fields (NO raw email PII):
+    // Fields (NO raw email/phone PII):
     //   - uid: string (required, immutable, == uid, 1..128 chars)
-    //   - role: string (required, immutable on update, 'manager' | 'member')
+    //   - role: string (required, 'manager' | 'member'; immutable except atomic handover)
     //   - displayName: string (required, 1..100 chars)
     //   - linkedMemberId: string | null (required, 1..64 chars or null)
-    //   - joinSource: string (required, immutable, 'creator' | 'invite_code' | 'email_invite' | 'manager_added')
+    //   - joinSource: string (required, immutable, 'creator' | 'invite_code' | 'email_invite' | 'phone_invite' | 'manager_transfer' | 'manager_added')
     //   - inviteCodeUsed: string | null (required, immutable, ^[A-Z0-9-]{6,16}$ or null)
     //   - joinedAt: timestamp (required, immutable, == request.time on create)
     //
@@ -70,6 +83,36 @@ service cloud.firestore {
     //   - messId: string (required, immutable, == messId, 1..128 chars)
     //   - messName: string (required, 1..100 chars)
     //   - createdAt: timestamp (required, == request.time on create; unchanged or request.time on upsert)
+    //
+    // Collection: messes/{messId}/phoneInvites
+    // Document ID: {phoneNumber} (strict E.164 phone number, ^\+[1-9][0-9]{6,14}$)
+    // Fields:
+    //   - phoneNumber: string (required, immutable, == phoneNumber, valid E.164)
+    //   - memberId: string (required, 1..64 chars, must exist in messes/{messId}/members)
+    //   - messId: string (required, immutable, == messId, 1..128 chars)
+    //   - messName: string (required, 1..100 chars)
+    //   - createdAt: timestamp (required, == request.time on create; unchanged or request.time on upsert)
+    //
+    // Collection: messes/{messId}/managerTransfers
+    // Document ID: {transferId}
+    // Fields:
+    //   - id: string (required, immutable, == transferId, 1..128 chars)
+    //   - messId: string (required, immutable, == messId, 1..128 chars)
+    //   - messName: string (required, immutable, 1..100 chars)
+    //   - fromUid: string (required, immutable, == request.auth.uid on create)
+    //   - fromName: string (required, immutable, 1..100 chars)
+    //   - targetUid: string | null (required, immutable, 1..128 chars or null)
+    //   - targetEmail: string | null (required, immutable, lowercase email or null)
+    //   - targetPhone: string | null (required, immutable, E.164 phone or null)
+    //   - targetMemberId: string | null (required, immutable, 1..64 chars or null)
+    //   - targetName: string (required, immutable, 1..100 chars)
+    //   - targetMonthKey: string (required, immutable, YYYY-MM)
+    //   - handoverCode: string (required, immutable, ^[A-Z0-9-]{6,16}$)
+    //   - status: string (required, 'pending' | 'accepted' | 'cancelled'; pending -> accepted|cancelled)
+    //   - acceptedByUid: string | null (required, null on create, == request.auth.uid on accept)
+    //   - createdAt: timestamp (required, immutable, == request.time on create)
+    //   - expiresAt: timestamp (required, immutable, > request.time on create and accept)
+    //   - acceptedAt: timestamp | null (required, null on create, == request.time on accept)
     //
     // Collection: messes/{messId}/members
     // Document ID: {memberId} (1..64 chars)
@@ -88,6 +131,8 @@ service cloud.firestore {
     //   - year: int (required, immutable, 2000..2100)
     //   - month: int (required, immutable, 1..12)
     //   - label: string (required, immutable, 1..40 chars)
+    //   - managerUid: string (required on create, optional for legacy docs, 1..128 chars)
+    //   - managerName: string (required on create, optional for legacy docs, 1..100 chars)
     //   - utilityConfig: map (required: gasBill, khalaBill, otherBill, otherBillLabel, splitMode, activeMemberIds, customShares)
     //   - isLocked: bool (required)
     //   - createdAt: timestamp (required, immutable, == request.time on create)
@@ -108,6 +153,7 @@ service cloud.firestore {
     //   - day: int (required, 1..31)
     //   - dateIso: string (required, YYYY-MM-DD, 10 chars)
     //   - amount: number (required, > 0 && <= 10000000)
+    //   - kind: string (optional for legacy/CSV docs, 'expense' | 'deduction')
     //   - items: string (required, 1..300 chars)
     //   - shopperMemberId: string | null (required, 1..64 chars or null)
     //   - shopperName: string (required, 1..80 chars)
@@ -122,6 +168,7 @@ service cloud.firestore {
     //   - memberId: string (required, 1..64 chars)
     //   - installmentLabel: string (required, 1..60 chars)
     //   - amount: number (required, > 0 && <= 10000000)
+    //   - kind: string (optional for legacy/CSV docs, 'deposit' | 'refund')
     //   - day: int (required, 1..31)
     //   - note: string (required, 0..200 chars)
     //   - createdByUid: string (required, immutable, == request.auth.uid on create)
@@ -147,6 +194,20 @@ service cloud.firestore {
 
     function isAuthenticated() {
       return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isAuthenticated() &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true &&
+             'email' in request.auth.token &&
+             request.auth.token.email is string;
+    }
+
+    function hasVerifiedPhone() {
+      return isAuthenticated() &&
+             'phone_number' in request.auth.token &&
+             request.auth.token.phone_number is string;
     }
 
     function isOwner(userId) {
@@ -176,6 +237,13 @@ service cloud.firestore {
              email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
     }
 
+    function isValidE164Phone(phone) {
+      return phone is string &&
+             phone.size() >= 8 &&
+             phone.size() <= 16 &&
+             phone.matches("^\\+[1-9][0-9]{6,14}$");
+    }
+
     function isValidMonthKeyFormat(mk) {
       return mk is string && mk.matches("^\\d{4}-(0[1-9]|1[0-2])$");
     }
@@ -193,32 +261,56 @@ service cloud.firestore {
     // ===============================================================
     // Mess Authorization & Relationship Helpers
     // ===============================================================
-    // NOTE: exists()/get() are used for read & delete rules;
+    // NOTE: exists()/get() are used for read & delete rules and pre-transaction checks;
     // existsAfter()/getAfter() are used ONLY in write (create/update) rules
-    // to support atomic multi-document writeBatch operations such as workspace creation.
+    // to support atomic writeBatch & runTransaction operations.
 
     function messExists(messId) {
       return exists(/databases/$(database)/documents/messes/$(messId));
+    }
+
+    function messBefore(messId) {
+      return get(/databases/$(database)/documents/messes/$(messId));
     }
 
     function messExistsAfter(messId) {
       return existsAfter(/databases/$(database)/documents/messes/$(messId));
     }
 
+    function messAfter(messId) {
+      return getAfter(/databases/$(database)/documents/messes/$(messId));
+    }
+
     function monthExistsAfter(messId, monthKey) {
       return existsAfter(/databases/$(database)/documents/messes/$(messId)/months/$(monthKey));
+    }
+
+    function transferExistsBefore(messId, transferId) {
+      return exists(/databases/$(database)/documents/messes/$(messId)/managerTransfers/$(transferId));
+    }
+
+    function transferBefore(messId, transferId) {
+      return get(/databases/$(database)/documents/messes/$(messId)/managerTransfers/$(transferId));
+    }
+
+    function transferExistsAfter(messId, transferId) {
+      return existsAfter(/databases/$(database)/documents/messes/$(messId)/managerTransfers/$(transferId));
+    }
+
+    function transferAfter(messId, transferId) {
+      return getAfter(/databases/$(database)/documents/messes/$(messId)/managerTransfers/$(transferId));
     }
 
     function isMessManager(messId) {
       return isAuthenticated() &&
              messExists(messId) &&
-             get(/databases/$(database)/documents/messes/$(messId)).data.managerUid == request.auth.uid;
+             messBefore(messId).data.managerUid == request.auth.uid;
     }
 
     function isMessManagerAfter(messId) {
       return isAuthenticated() &&
              messExistsAfter(messId) &&
-             getAfter(/databases/$(database)/documents/messes/$(messId)).data.managerUid == request.auth.uid;
+             messAfter(messId).data.managerUid == request.auth.uid;
     }
 
     function isMessMember(messId) {
@@ -233,7 +325,7 @@ service cloud.firestore {
     function isAuthorizedUserMessRef(uid, messId, role) {
       return (role == 'manager' &&
               messExistsAfter(messId) &&
-              getAfter(/databases/$(database)/documents/messes/$(messId)).data.managerUid == uid) ||
+              messAfter(messId).data.managerUid == uid) ||
              (role == 'member' &&
               existsAfter(/databases/$(database)/documents/messes/$(messId)/memberships/$(uid)));
     }
@@ -247,11 +339,18 @@ service cloud.firestore {
     }
 
     function hasValidVerifiedEmailInvite(messId) {
-      return request.auth.token.email_verified == true &&
-             request.auth.token.email is string &&
+      return hasVerifiedEmail() &&
              exists(/databases/$(database)/documents/messes/$(messId)/emailInvites/$(request.auth.token.email.lower())) &&
              get(/databases/$(database)/documents/messes/$(messId)/emailInvites/$(request.auth.token.email.lower())).data.email == request.auth.token.email.lower() &&
              get(/databases/$(database)/documents/messes/$(messId)/emailInvites/$(request.auth.token.email.lower())).data.messId == messId &&
+             messExists(messId);
+    }
+
+    function hasValidVerifiedPhoneInvite(messId) {
+      return hasVerifiedPhone() &&
+             exists(/databases/$(database)/documents/messes/$(messId)/phoneInvites/$(request.auth.token.phone_number)) &&
+             get(/databases/$(database)/documents/messes/$(messId)/phoneInvites/$(request.auth.token.phone_number)).data.phoneNumber == request.auth.token.phone_number &&
+             get(/databases/$(database)/documents/messes/$(messId)/phoneInvites/$(request.auth.token.phone_number)).data.messId == messId &&
              messExists(messId);
     }
 
@@ -263,13 +362,82 @@ service cloud.firestore {
               exists(/databases/$(database)/documents/messes/$(messId)/members/$(memberId)));
     }
 
+    function isTransferSenderOrRecipient(data) {
+      return data.fromUid == request.auth.uid ||
+             data.targetUid == request.auth.uid ||
+             (hasVerifiedEmail() &&
+              data.targetEmail == request.auth.token.email.lower()) ||
+             (hasVerifiedPhone() &&
+              data.targetPhone == request.auth.token.phone_number);
+    }
+
+    function isValidAcceptedTransferTransition(messId, transferId, oldUid, newUid) {
+      return transferId is string &&
+             transferId.size() >= 1 &&
+             transferId.size() <= 128 &&
+             transferExistsBefore(messId, transferId) &&
+             transferExistsAfter(messId, transferId) &&
+             transferBefore(messId, transferId).data.status == 'pending' &&
+             transferBefore(messId, transferId).data.fromUid == oldUid &&
+             transferBefore(messId, transferId).data.expiresAt is timestamp &&
+             transferBefore(messId, transferId).data.expiresAt > request.time &&
+             transferAfter(messId, transferId).data.status == 'accepted' &&
+             transferAfter(messId, transferId).data.acceptedByUid == newUid;
+    }
+
+    function isAtomicHandoverPromotion(messId, newUid) {
+      return isOwner(newUid) &&
+             messExists(messId) &&
+             messBefore(messId).data.managerUid != newUid &&
+             messExistsAfter(messId) &&
+             messAfter(messId).data.managerUid == newUid &&
+             messAfter(messId).data.lastTransferId is string &&
+             isValidAcceptedTransferTransition(
+               messId,
+               messAfter(messId).data.lastTransferId,
+               messBefore(messId).data.managerUid,
+               newUid
+             );
+    }
+
+    function isAtomicHandoverDemotion(messId, oldUid) {
+      return isAuthenticated() &&
+             oldUid != request.auth.uid &&
+             messExists(messId) &&
+             messBefore(messId).data.managerUid == oldUid &&
+             messExistsAfter(messId) &&
+             messAfter(messId).data.managerUid == request.auth.uid &&
+             messAfter(messId).data.lastTransferId is string &&
+             isValidAcceptedTransferTransition(
+               messId,
+               messAfter(messId).data.lastTransferId,
+               oldUid,
+               request.auth.uid
+             );
+    }
+
+    function isAtomicHandoverMonthUpdate(messId) {
+      return isAuthenticated() &&
+             messExists(messId) &&
+             messBefore(messId).data.managerUid != request.auth.uid &&
+             messExistsAfter(messId) &&
+             messAfter(messId).data.managerUid == request.auth.uid &&
+             messAfter(messId).data.lastTransferId is string &&
+             isValidAcceptedTransferTransition(
+               messId,
+               messAfter(messId).data.lastTransferId,
+               messBefore(messId).data.managerUid,
+               request.auth.uid
+             );
+    }
+
     // ===============================================================
     // Domain Validators (Invoked in BOTH create and update rules)
     // ===============================================================
 
     function isValidUserProfile(data, uid) {
       return hasOnlyAllowedFields([
-               'uid', 'email', 'displayName', 'photoURL',
+               'uid', 'email', 'phoneNumber', 'displayName', 'photoURL',
                'activeMessId', 'createdAt', 'updatedAt'
              ]) &&
              hasRequiredFields([
@@ -282,6 +450,9 @@ service cloud.firestore {
              data.uid.size() <= 128 &&
              (data.email == null ||
               (isValidEmail(data.email) && data.email == data.email.lower())) &&
+             (!('phoneNumber' in data) ||
+              data.phoneNumber == null ||
+              isValidE164Phone(data.phoneNumber)) &&
              data.displayName is string &&
              data.displayName.size() >= 1 &&
              data.displayName.size() <= 100 &&
@@ -335,7 +506,8 @@ service cloud.firestore {
     function isValidMessWorkspace(data) {
       return hasOnlyAllowedFields([
                'name', 'currency', 'managerUid', 'managerName',
-               'inviteCode', 'inviteActive', 'createdAt', 'updatedAt'
+               'inviteCode', 'inviteActive', 'lastTransferId',
+               'createdAt', 'updatedAt'
              ]) &&
              hasRequiredFields([
                'name', 'currency', 'managerUid', 'managerName',
@@ -354,6 +526,11 @@ service cloud.firestore {
              data.managerName.size() <= 100 &&
              isValidInviteCodeFormat(data.inviteCode) &&
              data.inviteActive is bool &&
+             (!('lastTransferId' in data) ||
+              data.lastTransferId == null ||
+              (data.lastTransferId is string &&
+               data.lastTransferId.size() >= 1 &&
+               data.lastTransferId.size() <= 128)) &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
@@ -381,7 +558,10 @@ service cloud.firestore {
                data.linkedMemberId.size() >= 1 &&
                data.linkedMemberId.size() <= 64)) &&
              data.joinSource is string &&
-             data.joinSource in ['creator', 'invite_code', 'email_invite', 'manager_added'] &&
+             data.joinSource in [
+               'creator', 'invite_code', 'email_invite', 'phone_invite',
+               'manager_transfer', 'manager_added'
+             ] &&
              (data.inviteCodeUsed == null || isValidInviteCodeFormat(data.inviteCodeUsed)) &&
              data.joinedAt is timestamp;
     }
@@ -401,6 +581,107 @@ service cloud.firestore {
              data.messName is string &&
              data.messName.size() >= 1 &&
              data.messName.size() <= 100 &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidPhoneInvite(data, messId, phoneNumber) {
+      return hasOnlyAllowedFields(['phoneNumber', 'memberId', 'messId', 'messName', 'createdAt']) &&
+             hasRequiredFields(['phoneNumber', 'memberId', 'messId', 'messName', 'createdAt']) &&
+             isValidE164Phone(data.phoneNumber) &&
+             data.phoneNumber == phoneNumber &&
+             data.memberId is string &&
+             data.memberId.size() >= 1 &&
+             data.memberId.size() <= 64 &&
+             existsAfter(/databases/$(database)/documents/messes/$(messId)/members/$(data.memberId)) &&
+             data.messId is string &&
+             data.messId == messId &&
+             data.messName is string &&
+             data.messName.size() >= 1 &&
+             data.messName.size() <= 100 &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidManagerTransfer(data, messId, transferId) {
+      return hasOnlyAllowedFields([
+               'id', 'messId', 'messName', 'fromUid', 'fromName',
+               'targetUid', 'targetEmail', 'targetPhone', 'targetMemberId',
+               'targetName', 'targetMonthKey', 'handoverCode',
+               'status', 'acceptedByUid', 'createdAt', 'expiresAt', 'acceptedAt'
+             ]) &&
+             hasRequiredFields([
+               'id', 'messId', 'messName', 'fromUid', 'fromName',
+               'targetUid', 'targetEmail', 'targetPhone', 'targetMemberId',
+               'targetName', 'targetMonthKey', 'handoverCode',
+               'status', 'acceptedByUid', 'createdAt', 'expiresAt', 'acceptedAt'
+             ]) &&
+             data.id is string &&
+             data.id == transferId &&
+             data.id.size() >= 1 &&
+             data.id.size() <= 128 &&
+             data.messId is string &&
+             data.messId == messId &&
+             data.messId.size() >= 1 &&
+             data.messId.size() <= 128 &&
+             data.messName is string &&
+             data.messName.size() >= 1 &&
+             data.messName.size() <= 100 &&
+             data.fromUid is string &&
+             data.fromUid.size() >= 1 &&
+             data.fromUid.size() <= 128 &&
+             data.fromName is string &&
+             data.fromName.size() >= 1 &&
+             data.fromName.size() <= 100 &&
+             (data.targetUid == null ||
+              (data.targetUid is string &&
+               data.targetUid.size() >= 1 &&
+               data.targetUid.size() <= 128)) &&
+             (data.targetEmail == null ||
+              (isValidEmail(data.targetEmail) &&
+               data.targetEmail == data.targetEmail.lower())) &&
+             (data.targetPhone == null ||
+              isValidE164Phone(data.targetPhone)) &&
+             (data.targetMemberId == null ||
+              (data.targetMemberId is string &&
+               data.targetMemberId.size() >= 1 &&
+               data.targetMemberId.size() <= 64)) &&
+             data.targetName is string &&
+             data.targetName.size() >= 1 &&
+             data.targetName.size() <= 100 &&
+             isValidMonthKeyFormat(data.targetMonthKey) &&
+             isValidInviteCodeFormat(data.handoverCode) &&
+             data.status is string &&
+             data.status in ['pending', 'accepted', 'cancelled'] &&
+             (data.acceptedByUid == null ||
+              (data.acceptedByUid is string &&
+               data.acceptedByUid.size() >= 1 &&
+               data.acceptedByUid.size() <= 128)) &&
+             data.createdAt is timestamp &&
+             data.expiresAt is timestamp &&
+             (data.acceptedAt == null || data.acceptedAt is timestamp);
+    }
+
+    function isValidManagerTransferCode(data, code) {
+      return hasOnlyAllowedFields([
+               'code', 'messId', 'transferId', 'messName',
+               'targetMonthKey', 'active', 'createdAt'
+             ]) &&
+             hasRequiredFields([
+               'code', 'messId', 'transferId', 'messName',
+               'targetMonthKey', 'active', 'createdAt'
+             ]) &&
+             isValidInviteCodeFormat(data.code) &&
+             data.code == code &&
+             data.messId is string &&
+             data.messId.size() >= 1 &&
+             data.messId.size() <= 128 &&
+             data.transferId is string &&
+             data.transferId.size() >= 1 &&
+             data.transferId.size() <= 128 &&
+             data.messName is string &&
+             data.messName.size() >= 1 &&
+             data.messName.size() <= 100 &&
+             isValidMonthKeyFormat(data.targetMonthKey) &&
+             data.active is bool &&
              data.createdAt is timestamp;
     }
 
@@ -485,6 +766,7 @@ service cloud.firestore {
       return isValidMonthKeyFormat(monthKey) &&
              hasOnlyAllowedFields([
                'monthKey', 'year', 'month', 'label',
+               'managerUid', 'managerName',
                'utilityConfig', 'isLocked', 'createdAt', 'updatedAt'
              ]) &&
              hasRequiredFields([
@@ -502,6 +784,14 @@ service cloud.firestore {
              data.label is string &&
              data.label.size() >= 1 &&
              data.label.size() <= 40 &&
+             (!('managerUid' in data) ||
+              (data.managerUid is string &&
+               data.managerUid.size() >= 1 &&
+               data.managerUid.size() <= 128)) &&
+             (!('managerName' in data) ||
+              (data.managerName is string &&
+               data.managerName.size() >= 1 &&
+               data.managerName.size() <= 100)) &&
              isValidUtilityConfig(data.utilityConfig) &&
              data.isLocked is bool &&
              data.createdAt is timestamp &&
@@ -572,7 +862,7 @@ service cloud.firestore {
     function isValidBazarEntry(data, monthKey) {
       return isValidMonthKeyFormat(monthKey) &&
              hasOnlyAllowedFields([
-               'monthKey', 'day', 'dateIso', 'amount', 'items',
+               'monthKey', 'day', 'dateIso', 'amount', 'kind', 'items',
                'shopperMemberId', 'shopperName', 'createdByUid', 'createdAt', 'updatedAt'
              ]) &&
              hasRequiredFields([
@@ -588,6 +878,8 @@ service cloud.firestore {
              data.amount is number &&
              data.amount > 0 &&
              data.amount <= 10000000 &&
+             (!('kind' in data) ||
+              (data.kind is string && data.kind in ['expense', 'deduction'])) &&
              data.items is string &&
              data.items.size() >= 1 &&
              data.items.size() <= 300 &&
@@ -608,7 +900,7 @@ service cloud.firestore {
     function isValidDepositEntry(data, monthKey) {
       return isValidMonthKeyFormat(monthKey) &&
              hasOnlyAllowedFields([
-               'monthKey', 'memberId', 'installmentLabel', 'amount',
+               'monthKey', 'memberId', 'installmentLabel', 'amount', 'kind',
                'day', 'note', 'createdByUid', 'createdAt', 'updatedAt'
              ]) &&
              hasRequiredFields([
@@ -626,6 +918,8 @@ service cloud.firestore {
              data.amount is number &&
              data.amount > 0 &&
              data.amount <= 10000000 &&
+             (!('kind' in data) ||
+              (data.kind is string && data.kind in ['deposit', 'refund'])) &&
              data.day is int &&
              data.day >= 1 &&
              data.day <= 31 &&
@@ -645,7 +939,8 @@ service cloud.firestore {
         data.metadata.keys().hasOnly([
           'monthKey', 'memberId', 'day', 'mealType', 'oldValue', 'newValue',
           'amount', 'entryId', 'depositId', 'splitMode', 'total', 'status',
-          'memberCount', 'bazarCount'
+          'memberCount', 'bazarCount', 'targetName', 'targetMonthKey',
+          'fromUid', 'toUid'
         ]) &&
         (!('monthKey' in data.metadata) ||
          (data.metadata.monthKey is string && data.metadata.monthKey.size() <= 16)) &&
@@ -674,7 +969,15 @@ service cloud.firestore {
         (!('memberCount' in data.metadata) ||
          (data.metadata.memberCount is int && data.metadata.memberCount >= 0 && data.metadata.memberCount <= 500)) &&
         (!('bazarCount' in data.metadata) ||
-         (data.metadata.bazarCount is int && data.metadata.bazarCount >= 0 && data.metadata.bazarCount <= 5000))
+         (data.metadata.bazarCount is int && data.metadata.bazarCount >= 0 && data.metadata.bazarCount <= 5000)) &&
+        (!('targetName' in data.metadata) ||
+         (data.metadata.targetName is string && data.metadata.targetName.size() <= 100)) &&
+        (!('targetMonthKey' in data.metadata) ||
+         isValidMonthKeyFormat(data.metadata.targetMonthKey)) &&
+        (!('fromUid' in data.metadata) ||
+         (data.metadata.fromUid is string && data.metadata.fromUid.size() <= 128)) &&
+        (!('toUid' in data.metadata) ||
+         (data.metadata.toUid is string && data.metadata.toUid.size() <= 128))
       );
     }
 
@@ -690,10 +993,12 @@ service cloud.firestore {
              data.monthKey == monthKey &&
              data.action is string &&
              data.action in [
-               'meal_updated', 'bazar_added', 'bazar_updated', 'bazar_deleted',
-               'deposit_added', 'deposit_updated', 'deposit_deleted', 'bills_updated',
+               'meal_updated', 'bazar_added', 'bazar_deducted', 'bazar_updated',
+               'bazar_deleted', 'deposit_added', 'deposit_refunded',
+               'deposit_updated', 'deposit_deleted', 'bills_updated',
                'member_added', 'member_updated', 'csv_imported', 'month_created',
-               'settings_updated'
+               'settings_updated', 'manager_transfer_initiated',
+               'manager_transfer_cancelled', 'manager_transferred'
              ] &&
              data.summary is string &&
              data.summary.size() >= 1 &&
@@ -715,10 +1020,21 @@ service cloud.firestore {
     // Collection group read rule for verified pending email invite discovery:
     // Query MUST include where('email', '==', request.auth.token.email.lower()).
     match /{path=**}/emailInvites/{emailLower} {
-      allow read: if isAuthenticated() &&
-                    request.auth.token.email_verified == true &&
-                    request.auth.token.email is string &&
+      allow read: if hasVerifiedEmail() &&
                     resource.data.email == request.auth.token.email.lower();
+    }
+
+    // Collection group read rule for verified phone invite discovery:
+    // Query MUST include where('phoneNumber', '==', request.auth.token.phone_number).
+    match /{path=**}/phoneInvites/{phoneNumber} {
+      allow read: if hasVerifiedPhone() &&
+                    resource.data.phoneNumber == request.auth.token.phone_number;
+    }
+
+    // Collection group read rule for pending manager handover discovery:
+    // Query MUST filter by targetUid, verified targetEmail, or verified targetPhone.
+    match /{path=**}/managerTransfers/{transferId} {
+      allow read: if isAuthenticated() && isTransferSenderOrRecipient(resource.data);
     }
 
     // User profile & private mess references (Strictly Owner-Only / No Mixed Content)
@@ -763,15 +1079,61 @@ service cloud.firestore {
                       request.resource.data.createdAt == request.time &&
                       isMessManagerAfter(request.resource.data.messId);
       allow update: if isAuthenticated() &&
-                      resource.data.managerUid == request.auth.uid &&
                       isMessManagerAfter(resource.data.messId) &&
                       isValidInviteDoc(request.resource.data, code) &&
-                      areImmutableFieldsUnchanged(['code', 'messId', 'managerUid']) &&
-                      (request.resource.data.createdAt == resource.data.createdAt ||
-                       request.resource.data.createdAt == request.time);
+                      (
+                        // Regular manager update (settings/toggle)
+                        (resource.data.managerUid == request.auth.uid &&
+                         areImmutableFieldsUnchanged(['code', 'messId', 'managerUid']) &&
+                         (request.resource.data.createdAt == resource.data.createdAt ||
+                          request.resource.data.createdAt == request.time)) ||
+                        // Atomic handover acceptance: incoming manager updates managerUid only
+                        (resource.data.managerUid != request.auth.uid &&
+                         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['managerUid']) &&
+                         request.resource.data.managerUid == request.auth.uid &&
+                         messExists(resource.data.messId) &&
+                         messBefore(resource.data.messId).data.managerUid == resource.data.managerUid)
+                      );
       allow delete: if isAuthenticated() &&
                       resource.data.managerUid == request.auth.uid &&
                       isMessManager(resource.data.messId);
+    }
+
+    // One-time manager handover codes: get by signed-in user, list NEVER allowed
+    match /managerTransferCodes/{code} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated() &&
+                      isValidManagerTransferCode(request.resource.data, code) &&
+                      request.resource.data.active == true &&
+                      request.resource.data.createdAt == request.time &&
+                      isMessManager(request.resource.data.messId) &&
+                      isMessManagerAfter(request.resource.data.messId) &&
+                      transferExistsAfter(request.resource.data.messId, request.resource.data.transferId) &&
+                      transferAfter(request.resource.data.messId, request.resource.data.transferId).data.handoverCode == code &&
+                      transferAfter(request.resource.data.messId, request.resource.data.transferId).data.status == 'pending';
+      allow update: if isAuthenticated() &&
+                      isValidManagerTransferCode(request.resource.data, code) &&
+                      areImmutableFieldsUnchanged([
+                        'code', 'messId', 'transferId', 'messName', 'targetMonthKey', 'createdAt'
+                      ]) &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active']) &&
+                      resource.data.active == true &&
+                      request.resource.data.active == false &&
+                      (
+                        // Manager cancelling a pending handover
+                        (isMessManager(resource.data.messId) &&
+                         isMessManagerAfter(resource.data.messId) &&
+                         transferExistsAfter(resource.data.messId, resource.data.transferId) &&
+                         transferAfter(resource.data.messId, resource.data.transferId).data.status == 'cancelled') ||
+                        // Recipient accepting a pending handover atomically
+                        (transferExistsBefore(resource.data.messId, resource.data.transferId) &&
+                         transferBefore(resource.data.messId, resource.data.transferId).data.status == 'pending' &&
+                         transferExistsAfter(resource.data.messId, resource.data.transferId) &&
+                         transferAfter(resource.data.messId, resource.data.transferId).data.status == 'accepted' &&
+                         transferAfter(resource.data.messId, resource.data.transferId).data.acceptedByUid == request.auth.uid)
+                      );
+      allow delete: if false;
     }
 
     // Mess workspace & subcollections
@@ -787,17 +1149,40 @@ service cloud.firestore {
                       messId.size() <= 128 &&
                       isValidMessWorkspace(request.resource.data) &&
                       request.resource.data.managerUid == request.auth.uid &&
+                      (!('lastTransferId' in request.resource.data) ||
+                       request.resource.data.lastTransferId == null) &&
                       request.resource.data.createdAt == request.time &&
                       request.resource.data.updatedAt == request.time;
       allow update: if isAuthenticated() &&
-                      resource.data.managerUid == request.auth.uid &&
                       isValidMessWorkspace(request.resource.data) &&
-                      areImmutableFieldsUnchanged(['managerUid', 'createdAt']) &&
-                      request.resource.data.updatedAt == request.time;
+                      request.resource.data.updatedAt == request.time &&
+                      (
+                        // Regular manager update: managerUid, createdAt & lastTransferId immutable
+                        (resource.data.managerUid == request.auth.uid &&
+                         areImmutableFieldsUnchanged(['managerUid', 'createdAt', 'lastTransferId'])) ||
+                        // Atomic handover acceptance by nominated incoming manager
+                        (request.auth.uid != resource.data.managerUid &&
+                         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                           'managerUid', 'managerName', 'lastTransferId', 'updatedAt'
+                         ]) &&
+                         areImmutableFieldsUnchanged(['createdAt']) &&
+                         request.resource.data.managerUid == request.auth.uid &&
+                         request.resource.data.lastTransferId is string &&
+                         isValidAcceptedTransferTransition(
+                           messId,
+                           request.resource.data.lastTransferId,
+                           resource.data.managerUid,
+                           request.auth.uid
+                         ) &&
+                         (!exists(/databases/$(database)/documents/messes/$(messId)/memberships/$(resource.data.managerUid)) ||
+                          getAfter(/databases/$(database)/documents/messes/$(messId)/memberships/$(resource.data.managerUid)).data.role == 'member') &&
+                         existsAfter(/databases/$(database)/documents/messes/$(messId)/memberships/$(request.auth.uid)) &&
+                         getAfter(/databases/$(database)/documents/messes/$(messId)/memberships/$(request.auth.uid)).data.role == 'manager')
+                      );
       allow delete: if isAuthenticated() &&
                       resource.data.managerUid == request.auth.uid;
 
-      // Memberships (no email PII stored here)
+      // Memberships (no email/phone PII stored here)
       match /memberships/{uid} {
         // Users may get their own path (needed during join existence checks) or members/manager may read
         allow get: if isOwner(uid) || isMessMemberOrManager(messId);
@@ -824,22 +1209,56 @@ service cloud.firestore {
                            request.resource.data.role == 'member' &&
                            request.resource.data.joinSource == 'email_invite' &&
                            request.resource.data.inviteCodeUsed == null &&
-                           hasValidVerifiedEmailInvite(messId))
+                           hasValidVerifiedEmailInvite(messId)) ||
+                          // Self-join via verified phone invite (strictly role == 'member')
+                          (isOwner(uid) &&
+                           request.resource.data.role == 'member' &&
+                           request.resource.data.joinSource == 'phone_invite' &&
+                           request.resource.data.inviteCodeUsed == null &&
+                           hasValidVerifiedPhoneInvite(messId)) ||
+                          // Atomic manager handover promotion for a nominee without an existing membership
+                          (isOwner(uid) &&
+                           request.resource.data.role == 'manager' &&
+                           request.resource.data.joinSource == 'manager_transfer' &&
+                           request.resource.data.inviteCodeUsed == null &&
+                           isValidOptionalRosterMemberRef(messId, request.resource.data.linkedMemberId) &&
+                           isAtomicHandoverPromotion(messId, uid))
                         );
 
         allow update: if isAuthenticated() &&
                         isValidMembership(request.resource.data, uid) &&
                         areImmutableFieldsUnchanged([
-                          'uid', 'role', 'joinSource', 'inviteCodeUsed', 'joinedAt'
+                          'uid', 'joinSource', 'inviteCodeUsed', 'joinedAt'
                         ]) &&
-                        isValidOptionalRosterMemberRef(messId, request.resource.data.linkedMemberId) &&
                         (
-                          // Self-update: ONLY linkedMemberId may be updated
+                          // Regular self-update: ONLY linkedMemberId may be updated (role immutable)
                           (isOwner(uid) &&
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedMemberId'])) ||
-                          // Manager update: only displayName / linkedMemberId (role remains immutable)
-                          (isMessManagerAfter(messId) &&
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'linkedMemberId']))
+                           areImmutableFieldsUnchanged(['role']) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedMemberId']) &&
+                           isValidOptionalRosterMemberRef(messId, request.resource.data.linkedMemberId)) ||
+                          // Regular manager update: only displayName / linkedMemberId (role immutable)
+                          (isMessManager(messId) &&
+                           isMessManagerAfter(messId) &&
+                           areImmutableFieldsUnchanged(['role']) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'linkedMemberId']) &&
+                           (request.resource.data.linkedMemberId == resource.data.linkedMemberId ||
+                            isValidOptionalRosterMemberRef(messId, request.resource.data.linkedMemberId))) ||
+                          // Atomic handover promotion: existing member promoted member -> manager
+                          (isOwner(uid) &&
+                           resource.data.role == 'member' &&
+                           request.resource.data.role == 'manager' &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                             'role', 'displayName', 'linkedMemberId'
+                           ]) &&
+                           (request.resource.data.linkedMemberId == resource.data.linkedMemberId ||
+                            isValidOptionalRosterMemberRef(messId, request.resource.data.linkedMemberId)) &&
+                           isAtomicHandoverPromotion(messId, uid)) ||
+                          // Atomic handover demotion: outgoing manager demoted manager -> member
+                          (uid != request.auth.uid &&
+                           resource.data.role == 'manager' &&
+                           request.resource.data.role == 'member' &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role']) &&
+                           isAtomicHandoverDemotion(messId, uid))
                         );
 
         allow delete: if isMessManager(messId) && uid != request.auth.uid;
@@ -857,6 +1276,98 @@ service cloud.firestore {
                         (request.resource.data.createdAt == resource.data.createdAt ||
                          request.resource.data.createdAt == request.time);
         allow delete: if isMessManager(messId);
+      }
+
+      // Pre-assigned phone invites (PII: phone numbers visible ONLY to manager or verified matching invitee)
+      match /phoneInvites/{phoneNumber} {
+        allow read: if isMessManager(messId);
+        allow create: if isMessManagerAfter(messId) &&
+                        isValidPhoneInvite(request.resource.data, messId, phoneNumber) &&
+                        request.resource.data.createdAt == request.time;
+        allow update: if isMessManagerAfter(messId) &&
+                        isValidPhoneInvite(request.resource.data, messId, phoneNumber) &&
+                        areImmutableFieldsUnchanged(['phoneNumber', 'messId']) &&
+                        (request.resource.data.createdAt == resource.data.createdAt ||
+                         request.resource.data.createdAt == request.time);
+        allow delete: if isMessManager(messId);
+      }
+
+      // Manager role handover invitations (state-machine & PII locked)
+      match /managerTransfers/{transferId} {
+        allow get: if isAuthenticated() &&
+                     resource != null &&
+                     (isMessManager(messId) ||
+                      isTransferSenderOrRecipient(resource.data) ||
+                      (resource.data.status == 'pending' &&
+                       resource.data.targetUid == null &&
+                       request.auth.uid != resource.data.fromUid));
+        allow list: if isAuthenticated() &&
+                      (isMessManager(messId) ||
+                       isTransferSenderOrRecipient(resource.data));
+        allow create: if isMessManager(messId) &&
+                        isMessManagerAfter(messId) &&
+                        isValidManagerTransfer(request.resource.data, messId, transferId) &&
+                        request.resource.data.fromUid == request.auth.uid &&
+                        request.resource.data.status == 'pending' &&
+                        request.resource.data.acceptedByUid == null &&
+                        request.resource.data.acceptedAt == null &&
+                        request.resource.data.createdAt == request.time &&
+                        request.resource.data.expiresAt > request.time &&
+                        request.resource.data.expiresAt <= request.time + duration.value(30, 'd') &&
+                        request.resource.data.targetUid != request.auth.uid &&
+                        (request.resource.data.targetUid != null ||
+                         request.resource.data.targetEmail != null ||
+                         request.resource.data.targetPhone != null) &&
+                        existsAfter(/databases/$(database)/documents/managerTransferCodes/$(request.resource.data.handoverCode));
+        allow update: if isAuthenticated() &&
+                        isValidManagerTransfer(request.resource.data, messId, transferId) &&
+                        areImmutableFieldsUnchanged([
+                          'id', 'messId', 'messName', 'fromUid', 'fromName',
+                          'targetUid', 'targetEmail', 'targetPhone', 'targetMemberId',
+                          'targetName', 'targetMonthKey', 'handoverCode',
+                          'createdAt', 'expiresAt'
+                        ]) &&
+                        resource.data.status == 'pending' &&
+                        (
+                          // Cancel by current Mess Manager
+                          (isMessManager(messId) &&
+                           isMessManagerAfter(messId) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+                           request.resource.data.status == 'cancelled' &&
+                           request.resource.data.acceptedByUid == null &&
+                           request.resource.data.acceptedAt == null &&
+                           existsAfter(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)) &&
+                           getAfter(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)).data.active == false) ||
+                          // Accept atomically by eligible recipient
+                          (request.auth.uid != resource.data.fromUid &&
+                           messExists(messId) &&
+                           messBefore(messId).data.managerUid == resource.data.fromUid &&
+                           resource.data.expiresAt is timestamp &&
+                           resource.data.expiresAt > request.time &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                             'status', 'acceptedByUid', 'acceptedAt'
+                           ]) &&
+                           request.resource.data.status == 'accepted' &&
+                           request.resource.data.acceptedByUid == request.auth.uid &&
+                           request.resource.data.acceptedAt == request.time &&
+                           ((resource.data.targetUid != null &&
+                             resource.data.targetUid == request.auth.uid) ||
+                            (resource.data.targetUid == null &&
+                             ((hasVerifiedEmail() &&
+                               resource.data.targetEmail == request.auth.token.email.lower()) ||
+                              (hasVerifiedPhone() &&
+                               resource.data.targetPhone == request.auth.token.phone_number) ||
+                              (exists(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)) &&
+                               get(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)).data.active == true &&
+                               get(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)).data.transferId == transferId &&
+                               getAfter(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)).data.active == false)))) &&
+                           messExistsAfter(messId) &&
+                           messAfter(messId).data.managerUid == request.auth.uid &&
+                           messAfter(messId).data.lastTransferId == transferId &&
+                           existsAfter(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)) &&
+                           getAfter(/databases/$(database)/documents/managerTransferCodes/$(resource.data.handoverCode)).data.active == false)
+                        );
+        allow delete: if false;
       }
 
       // Mess roster members (read-only for members, manager-only writes)
@@ -878,14 +1389,27 @@ service cloud.firestore {
         allow read: if isMessMemberOrManager(messId);
         allow create: if isMessManagerAfter(messId) &&
                         isValidMonthDocument(request.resource.data, monthKey) &&
+                        hasRequiredFields(['managerUid', 'managerName']) &&
+                        request.resource.data.managerUid == request.auth.uid &&
                         request.resource.data.createdAt == request.time &&
                         request.resource.data.updatedAt == request.time;
         allow update: if isMessManagerAfter(messId) &&
                         isValidMonthDocument(request.resource.data, monthKey) &&
-                        areImmutableFieldsUnchanged([
-                          'monthKey', 'year', 'month', 'label', 'createdAt'
-                        ]) &&
-                        request.resource.data.updatedAt == request.time;
+                        request.resource.data.updatedAt == request.time &&
+                        (
+                          // Regular manager update (utilities / CSV import)
+                          areImmutableFieldsUnchanged([
+                            'monthKey', 'year', 'month', 'label',
+                            'managerUid', 'managerName', 'createdAt'
+                          ]) ||
+                          // Atomic handover acceptance updating effective month manager
+                          (request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                             'managerUid', 'managerName', 'updatedAt'
+                           ]) &&
+                           hasRequiredFields(['managerUid', 'managerName']) &&
+                           request.resource.data.managerUid == request.auth.uid &&
+                           isAtomicHandoverMonthUpdate(messId))
+                        );
         allow delete: if isMessManager(messId);
 
         match /meals/{memberId} {
@@ -934,7 +1458,7 @@ service cloud.firestore {
         // Immutable Audit Log: manager create-only, 100% immutable after creation
         match /logs/{logId} {
           allow read: if isMessMemberOrManager(messId);
-          allow create: if isMessManagerAfter(messId) &&
+          allow create: if (isMessManager(messId) || isMessManagerAfter(messId)) &&
                           monthExistsAfter(messId, monthKey) &&
                           isValidAuditLogEntry(request.resource.data, monthKey) &&
                           request.resource.data.actorUid == request.auth.uid &&

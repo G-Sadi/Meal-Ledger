@@ -3,7 +3,11 @@
 import React from "react";
 import { Printer } from "lucide-react";
 import { Button, DialogModal } from "@/components/ui/primitives";
-import { formatCurrency, formatSignedCurrency } from "@/lib/meal-math";
+import {
+  formatCurrency,
+  formatSignedCurrency,
+  getSignedBazarAmount,
+} from "@/lib/meal-math";
 import type {
   BazarEntry,
   ComputedMonthLedger,
@@ -16,6 +20,7 @@ export function PrintReportDialog({
   onOpenChange,
   messName,
   monthLabel,
+  monthManagerName,
   currency,
   ledger,
   bazarEntries,
@@ -25,6 +30,7 @@ export function PrintReportDialog({
   onOpenChange: (open: boolean) => void;
   messName: string;
   monthLabel: string;
+  monthManagerName?: string;
   currency: CurrencySymbol;
   ledger: ComputedMonthLedger;
   bazarEntries: BazarEntry[];
@@ -64,6 +70,11 @@ export function PrintReportDialog({
               <p className="text-sm text-slate-500">
                 Monthly Meal & Expense Statement — {monthLabel}
               </p>
+              {monthManagerName ? (
+                <p className="mt-0.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Managed by: {monthManagerName}
+                </p>
+              ) : null}
             </div>
             <div className="text-right text-xs tabular-nums text-slate-500">
               <div>Generated {new Date().toLocaleDateString()}</div>
@@ -192,19 +203,30 @@ export function PrintReportDialog({
               <div className="grid grid-cols-1 gap-1 text-xs tabular-nums sm:grid-cols-2">
                 {[...bazarEntries]
                   .sort((a, b) => a.day - b.day)
-                  .map((b) => (
-                    <div
-                      key={b.id}
-                      className="flex items-center justify-between border-b border-slate-100 py-1 dark:border-slate-900"
-                    >
-                      <span className="truncate pr-2">
-                        <strong>D{b.day}</strong> ({b.shopperName}): {b.items}
-                      </span>
-                      <span className="shrink-0 font-semibold">
-                        {formatCurrency(b.amount, currency)}
-                      </span>
-                    </div>
-                  ))}
+                  .map((b) => {
+                    const isDeduction = b.kind === "deduction";
+                    return (
+                      <div
+                        key={b.id}
+                        className="flex items-center justify-between border-b border-slate-100 py-1 dark:border-slate-900"
+                      >
+                        <span className="truncate pr-2">
+                          <strong>D{b.day}</strong> ({b.shopperName}):{" "}
+                          {isDeduction ? "[Deduction] " : ""}
+                          {b.items}
+                        </span>
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            isDeduction
+                              ? "text-rose-600 dark:text-rose-400"
+                              : ""
+                          }`}
+                        >
+                          {formatCurrency(getSignedBazarAmount(b), currency)}
+                        </span>
+                      </div>
+                    );
+                  })}
               </div>
             </div>
           ) : null}

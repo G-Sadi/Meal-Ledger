@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocs,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -14,22 +15,34 @@ import {
   type Firestore,
 } from "firebase/firestore";
 import type { ParsedMessCsv } from "@/lib/csv-parser";
+import { isMatchingTransferRecipient } from "@/lib/handover-logic";
 import {
   formatDateIso,
   formatMonthKey,
   formatMonthLabel,
   getDaysInMonth,
 } from "@/lib/meal-math";
-import { generateInviteCode, pickAvatarColor, slugifyMemberId } from "@/lib/utils";
+import { normalizePhoneNumber } from "@/lib/phone";
+import {
+  generateHandoverCode,
+  generateInviteCode,
+  pickAvatarColor,
+  slugifyMemberId,
+} from "@/lib/utils";
 import type {
   AuditActionType,
+  BazarEntryKind,
   CurrencySymbol,
+  DepositEntryKind,
   EmailInvite,
+  ManagerTransfer,
   MealDaysMap,
   MealType,
   MemberStatus,
   MessWorkspace,
+  PhoneInvite,
   RosterMember,
+  UserRole,
   UtilityConfig,
 } from "@/types/mess";
 
@@ -52,18 +65,35 @@ export async function upsertUserProfile(
   user: {
     uid: string;
     email: string | null;
+    phoneNumber?: string | null;
     displayName: string | null;
     photoURL: string | null;
   },
 ): Promise<void> {
   const userRef = doc(db, "users", user.uid);
   const existing = await getDoc(userRef);
-  const displayName = user.displayName?.trim() || user.email?.split("@")[0] || "Mess User";
+  const normalizedPhone = user.phoneNumber
+    ? normalizePhoneNumber(user.phoneNumber)
+    : null;
+  const lowerEmail = user.email ? user.email.trim().toLowerCase() : null;
+  const existingData = existing.exists() ? existing.data() : null;
+  const existingDisplayName =
+    typeof existingData?.displayName === "string" &&
+    existingData.displayName.trim() &&
+    existingData.displayName.trim() !== "Mess User"
+      ? existingData.displayName.trim()
+      : null;
+  const displayName =
+    user.displayName?.trim() ||
+    existingDisplayName ||
+    lowerEmail?.split("@")[0] ||
+    "Mess User";
 
   if (!existing.exists()) {
     await setDoc(userRef, {
       uid: user.uid,
-      email: user.email ? user.email.toLowerCase() : null,
+      email: lowerEmail,
+      phoneNumber: normalizedPhone,
       displayName,
       photoURL: user.photoURL ?? null,
       activeMessId: null,
@@ -71,10 +101,19 @@ export async function upsertUserProfile(
       updatedAt: serverTimestamp(),
     });
   } else {
+    const resolvedEmail =
+      lowerEmail ??
+      (typeof existingData?.email === "string" ? existingData.email : null);
+    const resolvedPhone =
+      normalizedPhone ??
+      (typeof existingData?.phoneNumber === "string"
+        ? existingData.phoneNumber
+        : null);
     await updateDoc(userRef, {
-      email: user.email ? user.email.toLowerCase() : null,
+      email: resolvedEmail,
+      phoneNumber: resolvedPhone,
       displayName,
-      photoURL: user.photoURL ?? null,
+      photoURL: user.photoURL ?? existingData?.photoURL ?? null,
       updatedAt: serverTimestamp(),
     });
   }
@@ -106,6 +145,29 @@ export async function findPendingEmailInvites(
     const data = d.data();
     return {
       email: String(data.email ?? lower),
+      memberId: String(data.memberId ?? ""),
+      messId: String(data.messId ?? ""),
+      messName: String(data.messName ?? "Mess Workspace"),
+      createdAt: timestampToMillis(data.createdAt),
+    };
+  });
+}
+
+export async function findPendingPhoneInvites(
+  db: Firestore,
+  phoneNumber: string,
+): Promise<PhoneInvite[]> {
+  const normalized = normalizePhoneNumber(phoneNumber);
+  if (!normalized) return [];
+  const q = query(
+    collectionGroup(db, "phoneInvites"),
+    where("phoneNumber", "==", normalized),
+  );
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => {
+    const data = d.data();
+    return {
+      phoneNumber: String(data.phoneNumber ?? normalized),
       memberId: String(data.memberId ?? ""),
       messId: String(data.messId ?? ""),
       messName: String(data.messName ?? "Mess Workspace"),
@@ -155,6 +217,7 @@ export async function createMessWorkspace(
     managerName: params.managerName.trim(),
     inviteCode,
     inviteActive: true,
+    lastTransferId: null,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -230,6 +293,8 @@ export async function createMessWorkspace(
     year,
     month,
     label: formatMonthLabel(year, month),
+    managerUid: params.uid,
+    managerName: params.managerName.trim(),
     utilityConfig: {
       gasBill: 0,
       khalaBill: 0,
@@ -359,6 +424,49 @@ export async function joinMessByEmailInvite(
   await batch.commit();
 }
 
+export async function joinMessByPhoneInvite(
+  db: Firestore,
+  params: {
+    uid: string;
+    displayName: string;
+    invite: PhoneInvite;
+  },
+): Promise<void> {
+  const { uid, displayName, invite } = params;
+  const membershipRef = doc(db, "messes", invite.messId, "memberships", uid);
+  const existing = await getDoc(membershipRef);
+
+  const batch = writeBatch(db);
+  if (!existing.exists()) {
+    batch.set(membershipRef, {
+      uid,
+      role: "member",
+      displayName: displayName.trim(),
+      linkedMemberId: invite.memberId || null,
+      joinSource: "phone_invite",
+      inviteCodeUsed: null,
+      joinedAt: serverTimestamp(),
+    });
+  }
+
+  batch.set(doc(db, "users", uid, "messRefs", invite.messId), {
+    messId: invite.messId,
+    messName: invite.messName,
+    role: existing.exists()
+      ? String(existing.data().role ?? "member")
+      : "member",
+    joinedAt: serverTimestamp(),
+  });
+
+  batch.set(
+    doc(db, "users", uid),
+    { activeMessId: invite.messId, updatedAt: serverTimestamp() },
+    { merge: true },
+  );
+
+  await batch.commit();
+}
+
 export async function linkSelfMemberRow(
   db: Firestore,
   params: {
@@ -454,6 +562,7 @@ export async function addBazarEntry(
     month: number;
     day: number;
     amount: number;
+    kind?: BazarEntryKind;
     items: string;
     shopperMemberId: string | null;
     shopperName: string;
@@ -461,20 +570,23 @@ export async function addBazarEntry(
     actorUid: string;
     actorName: string;
   },
-): Promise<void> {
+): Promise<string> {
   const bazarRef = doc(
     collection(db, "messes", params.messId, "months", params.monthKey, "bazar"),
   );
   const logRef = doc(
     collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
   );
+  const entryKind: BazarEntryKind = params.kind ?? "expense";
+  const cleanAmount = Number(params.amount.toFixed(2));
 
   const batch = writeBatch(db);
   batch.set(bazarRef, {
     monthKey: params.monthKey,
     day: params.day,
     dateIso: formatDateIso(params.year, params.month, params.day),
-    amount: Number(params.amount.toFixed(2)),
+    amount: cleanAmount,
+    kind: entryKind,
     items: params.items.trim(),
     shopperMemberId: params.shopperMemberId,
     shopperName: params.shopperName.trim(),
@@ -485,15 +597,21 @@ export async function addBazarEntry(
 
   batch.set(logRef, {
     monthKey: params.monthKey,
-    action: "bazar_added" satisfies AuditActionType,
-    summary: `Added Bazar ${params.currency}${params.amount.toFixed(2)} (Day ${params.day}): ${params.items.trim()} (${params.shopperName.trim()})`,
+    action: (entryKind === "deduction"
+      ? "bazar_deducted"
+      : "bazar_added") satisfies AuditActionType,
+    summary:
+      entryKind === "deduction"
+        ? `Deducted ${params.currency}${cleanAmount.toFixed(2)} from Day ${params.day} bazar (${params.items.trim()})`
+        : `Added Bazar ${params.currency}${cleanAmount.toFixed(2)} (Day ${params.day}): ${params.items.trim()} (${params.shopperName.trim()})`,
     actorUid: params.actorUid,
     actorName: params.actorName,
-    metadata: { day: params.day, amount: Number(params.amount.toFixed(2)) },
+    metadata: { day: params.day, amount: cleanAmount },
     createdAt: serverTimestamp(),
   });
 
   await batch.commit();
+  return bazarRef.id;
 }
 
 export async function updateBazarEntry(
@@ -506,6 +624,7 @@ export async function updateBazarEntry(
     entryId: string;
     day: number;
     amount: number;
+    kind?: BazarEntryKind;
     items: string;
     shopperMemberId: string | null;
     shopperName: string;
@@ -526,12 +645,15 @@ export async function updateBazarEntry(
   const logRef = doc(
     collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
   );
+  const entryKind: BazarEntryKind = params.kind ?? "expense";
+  const cleanAmount = Number(params.amount.toFixed(2));
 
   const batch = writeBatch(db);
   batch.update(bazarRef, {
     day: params.day,
     dateIso: formatDateIso(params.year, params.month, params.day),
-    amount: Number(params.amount.toFixed(2)),
+    amount: cleanAmount,
+    kind: entryKind,
     items: params.items.trim(),
     shopperMemberId: params.shopperMemberId,
     shopperName: params.shopperName.trim(),
@@ -541,10 +663,10 @@ export async function updateBazarEntry(
   batch.set(logRef, {
     monthKey: params.monthKey,
     action: "bazar_updated" satisfies AuditActionType,
-    summary: `Updated Day ${params.day} Bazar to ${params.currency}${params.amount.toFixed(2)}: ${params.items.trim()}`,
+    summary: `Updated Day ${params.day} ${entryKind === "deduction" ? "Bazar Deduction" : "Bazar"} to ${entryKind === "deduction" ? "-" : ""}${params.currency}${cleanAmount.toFixed(2)}: ${params.items.trim()}`,
     actorUid: params.actorUid,
     actorName: params.actorName,
-    metadata: { entryId: params.entryId, day: params.day, amount: params.amount },
+    metadata: { entryId: params.entryId, day: params.day, amount: cleanAmount },
     createdAt: serverTimestamp(),
   });
 
@@ -559,6 +681,7 @@ export async function deleteBazarEntry(
     entryId: string;
     day: number;
     amount: number;
+    kind?: BazarEntryKind;
     items: string;
     currency: CurrencySymbol;
     actorUid: string;
@@ -583,7 +706,7 @@ export async function deleteBazarEntry(
   batch.set(logRef, {
     monthKey: params.monthKey,
     action: "bazar_deleted" satisfies AuditActionType,
-    summary: `Removed Day ${params.day} Bazar ${params.currency}${params.amount.toFixed(2)} (${params.items})`,
+    summary: `Removed Day ${params.day} ${params.kind === "deduction" ? "Bazar Deduction" : "Bazar"} ${params.kind === "deduction" ? "-" : ""}${params.currency}${params.amount.toFixed(2)} (${params.items})`,
     actorUid: params.actorUid,
     actorName: params.actorName,
     metadata: { entryId: params.entryId, day: params.day },
@@ -602,26 +725,30 @@ export async function addDepositEntry(
     memberName: string;
     installmentLabel: string;
     amount: number;
+    kind?: DepositEntryKind;
     day: number;
     note: string;
     currency: CurrencySymbol;
     actorUid: string;
     actorName: string;
   },
-): Promise<void> {
+): Promise<string> {
   const depRef = doc(
     collection(db, "messes", params.messId, "months", params.monthKey, "deposits"),
   );
   const logRef = doc(
     collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
   );
+  const entryKind: DepositEntryKind = params.kind ?? "deposit";
+  const cleanAmount = Number(params.amount.toFixed(2));
 
   const batch = writeBatch(db);
   batch.set(depRef, {
     monthKey: params.monthKey,
     memberId: params.memberId,
     installmentLabel: params.installmentLabel.trim(),
-    amount: Number(params.amount.toFixed(2)),
+    amount: cleanAmount,
+    kind: entryKind,
     day: params.day,
     note: params.note.trim(),
     createdByUid: params.actorUid,
@@ -631,11 +758,74 @@ export async function addDepositEntry(
 
   batch.set(logRef, {
     monthKey: params.monthKey,
-    action: "deposit_added" satisfies AuditActionType,
-    summary: `Recorded ${params.installmentLabel.trim()} ${params.currency}${params.amount.toFixed(2)} for ${params.memberName}`,
+    action: (entryKind === "refund"
+      ? "deposit_refunded"
+      : "deposit_added") satisfies AuditActionType,
+    summary:
+      entryKind === "refund"
+        ? `Refunded/deducted ${params.currency}${cleanAmount.toFixed(2)} from ${params.memberName}'s deposit (${params.installmentLabel.trim()}${params.note.trim() ? `: ${params.note.trim()}` : ""})`
+        : `Recorded ${params.installmentLabel.trim()} ${params.currency}${cleanAmount.toFixed(2)} for ${params.memberName}`,
     actorUid: params.actorUid,
     actorName: params.actorName,
-    metadata: { memberId: params.memberId, amount: params.amount },
+    metadata: { memberId: params.memberId, amount: cleanAmount },
+    createdAt: serverTimestamp(),
+  });
+
+  await batch.commit();
+  return depRef.id;
+}
+
+export async function updateDepositEntry(
+  db: Firestore,
+  params: {
+    messId: string;
+    monthKey: string;
+    depositId: string;
+    memberId: string;
+    memberName: string;
+    installmentLabel: string;
+    amount: number;
+    kind?: DepositEntryKind;
+    day: number;
+    note: string;
+    currency: CurrencySymbol;
+    actorUid: string;
+    actorName: string;
+  },
+): Promise<void> {
+  const depRef = doc(
+    db,
+    "messes",
+    params.messId,
+    "months",
+    params.monthKey,
+    "deposits",
+    params.depositId,
+  );
+  const logRef = doc(
+    collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
+  );
+  const entryKind: DepositEntryKind = params.kind ?? "deposit";
+  const cleanAmount = Number(params.amount.toFixed(2));
+
+  const batch = writeBatch(db);
+  batch.update(depRef, {
+    memberId: params.memberId,
+    installmentLabel: params.installmentLabel.trim(),
+    amount: cleanAmount,
+    kind: entryKind,
+    day: params.day,
+    note: params.note.trim(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(logRef, {
+    monthKey: params.monthKey,
+    action: "deposit_updated" satisfies AuditActionType,
+    summary: `Updated ${params.memberName}'s ${params.installmentLabel.trim()} to ${entryKind === "refund" ? "-" : ""}${params.currency}${cleanAmount.toFixed(2)}`,
+    actorUid: params.actorUid,
+    actorName: params.actorName,
+    metadata: { depositId: params.depositId, memberId: params.memberId, amount: cleanAmount },
     createdAt: serverTimestamp(),
   });
 
@@ -651,6 +841,7 @@ export async function deleteDepositEntry(
     memberName: string;
     installmentLabel: string;
     amount: number;
+    kind?: DepositEntryKind;
     currency: CurrencySymbol;
     actorUid: string;
     actorName: string;
@@ -674,7 +865,7 @@ export async function deleteDepositEntry(
   batch.set(logRef, {
     monthKey: params.monthKey,
     action: "deposit_deleted" satisfies AuditActionType,
-    summary: `Deleted ${params.installmentLabel} ${params.currency}${params.amount.toFixed(2)} for ${params.memberName}`,
+    summary: `Deleted ${params.installmentLabel} ${params.kind === "refund" ? "-" : ""}${params.currency}${params.amount.toFixed(2)} for ${params.memberName}`,
     actorUid: params.actorUid,
     actorName: params.actorName,
     metadata: { depositId: params.depositId },
@@ -752,6 +943,8 @@ export async function createMonthDocument(
     year: params.year,
     month: params.month,
     label,
+    managerUid: params.actorUid,
+    managerName: params.actorName.trim(),
     utilityConfig: {
       gasBill: 0,
       khalaBill: 0,
@@ -805,6 +998,7 @@ export async function addRosterMember(
     month: number;
     displayName: string;
     emailInvite?: string;
+    phoneInvite?: string;
     existingMembers: RosterMember[];
     actorUid: string;
     actorName: string;
@@ -861,13 +1055,38 @@ export async function addRosterMember(
     );
   }
 
+  const normalizedPhone = params.phoneInvite?.trim()
+    ? normalizePhoneNumber(params.phoneInvite)
+    : null;
+  if (normalizedPhone) {
+    batch.set(
+      doc(db, "messes", params.messId, "phoneInvites", normalizedPhone),
+      {
+        phoneNumber: normalizedPhone,
+        memberId,
+        messId: params.messId,
+        messName: params.messName,
+        createdAt: serverTimestamp(),
+      },
+    );
+  }
+
+  const inviteSuffix =
+    normalizedEmail && normalizedPhone
+      ? " (with email & phone invite)"
+      : normalizedEmail
+        ? " (with email invite)"
+        : normalizedPhone
+          ? " (with phone invite)"
+          : "";
+
   const logRef = doc(
     collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
   );
   batch.set(logRef, {
     monthKey: params.monthKey,
     action: "member_added" satisfies AuditActionType,
-    summary: `Added member ${params.displayName.trim()}${normalizedEmail ? " (with email invite)" : ""}`,
+    summary: `Added member ${params.displayName.trim()}${inviteSuffix}`,
     actorUid: params.actorUid,
     actorName: params.actorName,
     metadata: { memberId },
@@ -928,6 +1147,41 @@ export async function assignEmailInvite(
     messId: params.messId,
     messName: params.messName,
     createdAt: serverTimestamp(),
+  });
+}
+
+export async function assignPhoneInvite(
+  db: Firestore,
+  params: {
+    messId: string;
+    messName: string;
+    memberId: string;
+    phoneNumber: string;
+  },
+): Promise<void> {
+  const normalized = normalizePhoneNumber(params.phoneNumber);
+  if (!normalized) {
+    throw new Error("Enter a valid E.164 phone number (e.g. +8801712345678).");
+  }
+  await setDoc(doc(db, "messes", params.messId, "phoneInvites", normalized), {
+    phoneNumber: normalized,
+    memberId: params.memberId,
+    messId: params.messId,
+    messName: params.messName,
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function syncUserMessRefRole(
+  db: Firestore,
+  params: {
+    uid: string;
+    messId: string;
+    role: UserRole;
+  },
+): Promise<void> {
+  await updateDoc(doc(db, "users", params.uid, "messRefs", params.messId), {
+    role: params.role,
   });
 }
 
@@ -1171,4 +1425,528 @@ export async function importCsvIntoMonth(
     chunk.forEach((op) => op(batch));
     await batch.commit();
   }
+}
+
+export function mapManagerTransferDoc(
+  id: string,
+  data: Record<string, unknown>,
+): ManagerTransfer {
+  return {
+    id,
+    messId: String(data.messId ?? ""),
+    messName: String(data.messName ?? "Mess Workspace"),
+    fromUid: String(data.fromUid ?? ""),
+    fromName: String(data.fromName ?? "Current Manager"),
+    targetUid: typeof data.targetUid === "string" ? data.targetUid : null,
+    targetEmail:
+      typeof data.targetEmail === "string" ? data.targetEmail : null,
+    targetPhone:
+      typeof data.targetPhone === "string" ? data.targetPhone : null,
+    targetMemberId:
+      typeof data.targetMemberId === "string" ? data.targetMemberId : null,
+    targetName: String(data.targetName ?? "Incoming Manager"),
+    targetMonthKey: String(data.targetMonthKey ?? ""),
+    handoverCode: String(data.handoverCode ?? ""),
+    status:
+      data.status === "accepted" || data.status === "cancelled"
+        ? data.status
+        : "pending",
+    acceptedByUid:
+      typeof data.acceptedByUid === "string" ? data.acceptedByUid : null,
+    createdAt: timestampToMillis(data.createdAt),
+    expiresAt: timestampToMillis(data.expiresAt),
+    acceptedAt:
+      data.acceptedAt != null ? timestampToMillis(data.acceptedAt) : null,
+  };
+}
+
+export async function findPendingManagerTransfers(
+  db: Firestore,
+  params: {
+    uid: string;
+    email?: string | null;
+    emailVerified?: boolean;
+    phoneNumber?: string | null;
+  },
+): Promise<ManagerTransfer[]> {
+  const queries = [
+    getDocs(
+      query(
+        collectionGroup(db, "managerTransfers"),
+        where("targetUid", "==", params.uid),
+      ),
+    ),
+  ];
+
+  const lowerEmail = params.email?.trim().toLowerCase();
+  if (lowerEmail && params.emailVerified) {
+    queries.push(
+      getDocs(
+        query(
+          collectionGroup(db, "managerTransfers"),
+          where("targetEmail", "==", lowerEmail),
+        ),
+      ),
+    );
+  }
+
+  const normPhone = params.phoneNumber
+    ? normalizePhoneNumber(params.phoneNumber)
+    : null;
+  if (normPhone) {
+    queries.push(
+      getDocs(
+        query(
+          collectionGroup(db, "managerTransfers"),
+          where("targetPhone", "==", normPhone),
+        ),
+      ),
+    );
+  }
+
+  const snaps = await Promise.all(queries);
+  const now = Date.now();
+  const byKey = new Map<string, ManagerTransfer>();
+
+  for (const snap of snaps) {
+    for (const d of snap.docs) {
+      const mapped = mapManagerTransferDoc(
+        d.id,
+        d.data() as Record<string, unknown>,
+      );
+      if (
+        mapped.status === "pending" &&
+        mapped.expiresAt > now &&
+        mapped.fromUid !== params.uid
+      ) {
+        byKey.set(`${mapped.messId}:${mapped.id}`, mapped);
+      }
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function findManagerTransferByCode(
+  db: Firestore,
+  handoverCode: string,
+): Promise<ManagerTransfer> {
+  const cleanCode = handoverCode.trim().toUpperCase();
+  const codeSnap = await getDoc(doc(db, "managerTransferCodes", cleanCode));
+  if (!codeSnap.exists()) {
+    throw new Error(
+      "Invalid handover code. Ask the current Manager to send a fresh promotion invite.",
+    );
+  }
+  const codeData = codeSnap.data();
+  if (!codeData.active) {
+    throw new Error("This handover code has already been used or cancelled.");
+  }
+
+  const messId = String(codeData.messId ?? "");
+  const transferId = String(codeData.transferId ?? "");
+  if (!messId || !transferId) {
+    throw new Error("Malformed handover invite reference.");
+  }
+
+  const transferSnap = await getDoc(
+    doc(db, "messes", messId, "managerTransfers", transferId),
+  );
+  if (!transferSnap.exists()) {
+    throw new Error("Manager handover invite no longer exists.");
+  }
+
+  const transfer = mapManagerTransferDoc(
+    transferSnap.id,
+    transferSnap.data() as Record<string, unknown>,
+  );
+  if (transfer.status !== "pending") {
+    throw new Error(`This handover invite was already ${transfer.status}.`);
+  }
+  if (transfer.expiresAt <= Date.now()) {
+    throw new Error("This handover invite has expired.");
+  }
+  return transfer;
+}
+
+export async function initiateManagerTransfer(
+  db: Firestore,
+  params: {
+    messId: string;
+    messName: string;
+    fromUid: string;
+    fromName: string;
+    targetUid: string | null;
+    targetEmail: string | null;
+    targetPhone: string | null;
+    targetMemberId: string | null;
+    targetName: string;
+    targetMonthKey: string;
+    currentMonthKey: string;
+  },
+): Promise<{ transferId: string; handoverCode: string }> {
+  const transferRef = doc(
+    collection(db, "messes", params.messId, "managerTransfers"),
+  );
+  const handoverCode = generateHandoverCode();
+  const normalizedEmail = params.targetEmail
+    ? params.targetEmail.trim().toLowerCase()
+    : null;
+  const normalizedPhone = params.targetPhone
+    ? normalizePhoneNumber(params.targetPhone)
+    : null;
+  const expiresAt = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+  const batch = writeBatch(db);
+  batch.set(transferRef, {
+    id: transferRef.id,
+    messId: params.messId,
+    messName: params.messName.trim(),
+    fromUid: params.fromUid,
+    fromName: params.fromName.trim(),
+    targetUid: params.targetUid,
+    targetEmail: normalizedEmail,
+    targetPhone: normalizedPhone,
+    targetMemberId: params.targetMemberId,
+    targetName: params.targetName.trim(),
+    targetMonthKey: params.targetMonthKey,
+    handoverCode,
+    status: "pending",
+    acceptedByUid: null,
+    createdAt: serverTimestamp(),
+    expiresAt,
+    acceptedAt: null,
+  });
+
+  batch.set(doc(db, "managerTransferCodes", handoverCode), {
+    code: handoverCode,
+    messId: params.messId,
+    transferId: transferRef.id,
+    messName: params.messName.trim(),
+    targetMonthKey: params.targetMonthKey,
+    active: true,
+    createdAt: serverTimestamp(),
+  });
+
+  const logRef = doc(
+    collection(
+      db,
+      "messes",
+      params.messId,
+      "months",
+      params.currentMonthKey,
+      "logs",
+    ),
+  );
+  batch.set(logRef, {
+    monthKey: params.currentMonthKey,
+    action: "manager_transfer_initiated" satisfies AuditActionType,
+    summary: `Initiated Manager handover invite for ${params.targetName.trim()} (effective ${params.targetMonthKey})`,
+    actorUid: params.fromUid,
+    actorName: params.fromName.trim(),
+    metadata: {
+      targetName: params.targetName.trim(),
+      targetMonthKey: params.targetMonthKey,
+    },
+    createdAt: serverTimestamp(),
+  });
+
+  await batch.commit();
+  return { transferId: transferRef.id, handoverCode };
+}
+
+export async function cancelManagerTransfer(
+  db: Firestore,
+  params: {
+    messId: string;
+    transferId: string;
+    handoverCode: string;
+    targetName: string;
+    monthKey: string;
+    actorUid: string;
+    actorName: string;
+  },
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(
+    doc(db, "messes", params.messId, "managerTransfers", params.transferId),
+    { status: "cancelled" },
+  );
+  batch.update(doc(db, "managerTransferCodes", params.handoverCode), {
+    active: false,
+  });
+
+  const logRef = doc(
+    collection(db, "messes", params.messId, "months", params.monthKey, "logs"),
+  );
+  batch.set(logRef, {
+    monthKey: params.monthKey,
+    action: "manager_transfer_cancelled" satisfies AuditActionType,
+    summary: `Cancelled pending Manager handover invite for ${params.targetName}`,
+    actorUid: params.actorUid,
+    actorName: params.actorName,
+    metadata: { targetName: params.targetName },
+    createdAt: serverTimestamp(),
+  });
+
+  await batch.commit();
+}
+
+export async function acceptManagerTransfer(
+  db: Firestore,
+  params: {
+    messId: string;
+    transferId: string;
+    handoverCode?: string;
+    fallbackMonthKey?: string;
+    actor: {
+      uid: string;
+      displayName: string;
+      email: string | null;
+      emailVerified: boolean;
+      phoneNumber: string | null;
+    };
+  },
+): Promise<{
+  messId: string;
+  messName: string;
+  targetMonthKey: string;
+  newManagerName: string;
+}> {
+  return runTransaction(db, async (tx) => {
+    const messRef = doc(db, "messes", params.messId);
+    const transferRef = doc(
+      db,
+      "messes",
+      params.messId,
+      "managerTransfers",
+      params.transferId,
+    );
+
+    const [messSnap, transferSnap] = await Promise.all([
+      tx.get(messRef),
+      tx.get(transferRef),
+    ]);
+
+    if (!messSnap.exists()) {
+      throw new Error("Mess workspace no longer exists.");
+    }
+    if (!transferSnap.exists()) {
+      throw new Error("Manager promotion invite not found.");
+    }
+
+    const messData = messSnap.data();
+    const transfer = mapManagerTransferDoc(
+      transferSnap.id,
+      transferSnap.data() as Record<string, unknown>,
+    );
+
+    if (transfer.status !== "pending") {
+      throw new Error(`This promotion invite has already been ${transfer.status}.`);
+    }
+    if (transfer.expiresAt <= Date.now()) {
+      throw new Error("This promotion invite has expired.");
+    }
+
+    const oldManagerUid = String(messData.managerUid ?? "");
+    const oldManagerName = String(messData.managerName ?? transfer.fromName);
+    if (!oldManagerUid || transfer.fromUid !== oldManagerUid) {
+      throw new Error("The sender is no longer the active Manager of this mess.");
+    }
+    if (oldManagerUid === params.actor.uid) {
+      throw new Error("Current Manager cannot accept their own transfer.");
+    }
+
+    const codeMatches =
+      Boolean(params.handoverCode) &&
+      params.handoverCode!.trim().toUpperCase() === transfer.handoverCode;
+
+    if (transfer.targetUid) {
+      if (params.actor.uid !== transfer.targetUid) {
+        throw new Error(
+          "This Manager promotion is locked to another joined user account.",
+        );
+      }
+    } else if (!isMatchingTransferRecipient(transfer, params.actor) && !codeMatches) {
+      throw new Error(
+        "Your signed-in account does not match the nominated email or phone recipient.",
+      );
+    }
+
+    const codeRef = doc(db, "managerTransferCodes", transfer.handoverCode);
+    const oldMembershipRef = doc(
+      db,
+      "messes",
+      params.messId,
+      "memberships",
+      oldManagerUid,
+    );
+    const newMembershipRef = doc(
+      db,
+      "messes",
+      params.messId,
+      "memberships",
+      params.actor.uid,
+    );
+    const inviteCode =
+      typeof messData.inviteCode === "string" ? messData.inviteCode : "";
+    const inviteRef = inviteCode ? doc(db, "invites", inviteCode) : null;
+    const targetMonthRef = doc(
+      db,
+      "messes",
+      params.messId,
+      "months",
+      transfer.targetMonthKey,
+    );
+    const newUserMessRef = doc(
+      db,
+      "users",
+      params.actor.uid,
+      "messRefs",
+      params.messId,
+    );
+
+    const [
+      codeSnap,
+      oldMemSnap,
+      newMemSnap,
+      inviteSnap,
+      targetMonthSnap,
+      newUserMessSnap,
+    ] = await Promise.all([
+      tx.get(codeRef),
+      tx.get(oldMembershipRef),
+      tx.get(newMembershipRef),
+      inviteRef ? tx.get(inviteRef) : Promise.resolve(null),
+      tx.get(targetMonthRef),
+      tx.get(newUserMessRef),
+    ]);
+
+    if (!codeSnap.exists() || !codeSnap.data().active) {
+      throw new Error("This handover invite code is no longer active.");
+    }
+
+    let logMonthKey = transfer.targetMonthKey;
+    if (!targetMonthSnap.exists() && params.fallbackMonthKey) {
+      const fbRef = doc(
+        db,
+        "messes",
+        params.messId,
+        "months",
+        params.fallbackMonthKey,
+      );
+      const fbSnap = await tx.get(fbRef);
+      if (fbSnap.exists()) {
+        logMonthKey = params.fallbackMonthKey;
+      }
+    }
+
+    const newManagerName =
+      params.actor.displayName.trim() || transfer.targetName;
+    const messName = String(messData.name ?? transfer.messName);
+
+    tx.update(messRef, {
+      managerUid: params.actor.uid,
+      managerName: newManagerName,
+      lastTransferId: transfer.id,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (oldMemSnap.exists()) {
+      tx.update(oldMembershipRef, {
+        role: "member",
+      });
+    }
+
+    if (newMemSnap.exists()) {
+      const existingData = newMemSnap.data();
+      tx.update(newMembershipRef, {
+        role: "manager",
+        displayName: newManagerName,
+        linkedMemberId:
+          existingData.linkedMemberId ?? transfer.targetMemberId ?? null,
+      });
+    } else {
+      tx.set(newMembershipRef, {
+        uid: params.actor.uid,
+        role: "manager",
+        displayName: newManagerName,
+        linkedMemberId: transfer.targetMemberId ?? null,
+        joinSource: "manager_transfer",
+        inviteCodeUsed: null,
+        joinedAt: serverTimestamp(),
+      });
+    }
+
+    if (inviteRef && inviteSnap?.exists()) {
+      tx.update(inviteRef, {
+        managerUid: params.actor.uid,
+      });
+    }
+
+    tx.update(transferRef, {
+      status: "accepted",
+      acceptedByUid: params.actor.uid,
+      acceptedAt: serverTimestamp(),
+    });
+
+    tx.update(codeRef, {
+      active: false,
+    });
+
+    if (targetMonthSnap.exists()) {
+      tx.update(targetMonthRef, {
+        managerUid: params.actor.uid,
+        managerName: newManagerName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (newUserMessSnap.exists()) {
+      tx.update(newUserMessRef, {
+        messName,
+        role: "manager",
+      });
+    } else {
+      tx.set(newUserMessRef, {
+        messId: params.messId,
+        messName,
+        role: "manager",
+        joinedAt: serverTimestamp(),
+      });
+    }
+
+    tx.set(
+      doc(db, "users", params.actor.uid),
+      {
+        activeMessId: params.messId,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    const logRef = doc(
+      collection(db, "messes", params.messId, "months", logMonthKey, "logs"),
+    );
+    tx.set(logRef, {
+      monthKey: logMonthKey,
+      action: "manager_transferred" satisfies AuditActionType,
+      summary: `Manager role transferred from ${oldManagerName} to ${newManagerName} (${transfer.targetMonthKey})`,
+      actorUid: params.actor.uid,
+      actorName: newManagerName,
+      metadata: {
+        fromUid: oldManagerUid,
+        toUid: params.actor.uid,
+        targetMonthKey: transfer.targetMonthKey,
+      },
+      createdAt: serverTimestamp(),
+    });
+
+    return {
+      messId: params.messId,
+      messName,
+      targetMonthKey: transfer.targetMonthKey,
+      newManagerName,
+    };
+  });
 }

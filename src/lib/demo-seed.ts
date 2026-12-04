@@ -4,10 +4,12 @@ import type {
   BazarEntry,
   DepositEntry,
   EmailInvite,
+  ManagerTransfer,
   MealDaysMap,
   MessMembership,
   MessWorkspace,
   MonthDocument,
+  PhoneInvite,
   RosterMember,
 } from "@/types/mess";
 
@@ -16,6 +18,8 @@ export interface DemoStoreState {
   memberships: MessMembership[];
   members: RosterMember[];
   emailInvites: EmailInvite[];
+  phoneInvites: PhoneInvite[];
+  managerTransfers: ManagerTransfer[];
   months: MonthDocument[];
   mealsByMonth: Record<string, Record<string, MealDaysMap>>;
   bazarByMonth: Record<string, BazarEntry[]>;
@@ -145,6 +149,8 @@ export function createInitialDemoState(): DemoStoreState {
       year: 2026,
       month: 12,
       label: formatMonthLabel(2026, 12),
+      managerUid: "demo-manager-uid",
+      managerName: "Sadi (Manager)",
       utilityConfig: {
         gasBill: 1400,
         khalaBill: 3500,
@@ -163,6 +169,8 @@ export function createInitialDemoState(): DemoStoreState {
       year: 2026,
       month: 11,
       label: formatMonthLabel(2026, 11),
+      managerUid: "demo-manager-uid",
+      managerName: "Sadi (Manager)",
       utilityConfig: {
         gasBill: 1400,
         khalaBill: 3500,
@@ -514,6 +522,8 @@ export function createInitialDemoState(): DemoStoreState {
     memberships,
     members,
     emailInvites: [],
+    phoneInvites: [],
+    managerTransfers: [],
     months,
     mealsByMonth: {
       "2026-12": decMeals,
