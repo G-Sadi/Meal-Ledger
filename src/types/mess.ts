@@ -88,6 +88,25 @@ export interface EmailInvite {
   createdAt: number;
 }
 
+export type ContactType = "email" | "phone";
+
+export interface ContactDirectoryEntry {
+  contactKey: string;
+  uid: string;
+  displayName: string;
+  contactType: ContactType;
+  activeMessId: string | null;
+  updatedAt: number;
+}
+
+export interface InitialRoommateInput {
+  displayName: string;
+  email?: string;
+  phone?: string;
+  registeredUid?: string;
+  contactKey?: string;
+}
+
 export interface PhoneInvite {
   phoneNumber: string;
   memberId: string;
@@ -206,6 +225,8 @@ export type AuditActionType =
   | "bills_updated"
   | "member_added"
   | "member_updated"
+  | "member_removed"
+  | "member_left"
   | "csv_imported"
   | "month_created"
   | "settings_updated"

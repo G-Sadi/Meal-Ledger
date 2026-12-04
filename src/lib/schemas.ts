@@ -159,3 +159,11 @@ export const managerTransferInitiateSchema = z
         "Specify a joined member account, an email address, or a phone number for the nominee.",
     },
   );
+
+export const contactInputSchema = z.object({
+  contact: z
+    .string()
+    .trim()
+    .min(3, "Enter a registered email address or phone number")
+    .max(120, "Input is too long"),
+});
